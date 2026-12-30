@@ -11,6 +11,8 @@ import java.net.URL
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.security.MessageDigest
+import java.util.zip.Inflater
+import java.util.zip.InflaterInputStream
 import java.util.zip.ZipEntry
 
 /**
@@ -25,6 +27,8 @@ import java.util.zip.ZipEntry
 object PayloadExtractor {
 
     val STANDALONE_OPS = setOf(0, 1, 6, 7, 8, 14)
+    val DIFF_OPS = setOf(3, 5, 10) // BSDIFF, SOURCE_BSDIFF, BROTLI_BSDIFF
+    val CHAIN_OPS = STANDALONE_OPS + setOf(4) + DIFF_OPS
 
     fun opName(opType: Int): String = when (opType) {
         0 -> "REPLACE"
@@ -175,7 +179,11 @@ object PayloadExtractor {
         return -1
     }
 
-    private fun findPayloadEntry(reader: HttpRangeReader, targetName: String = "payload.bin"): Pair<Long, Long> {
+    private fun findZipEntryInfo(
+        reader: HttpRangeReader,
+        targetName: String,
+        requireStored: Boolean = true,
+    ): Triple<Long, Long, Int> {
         val tailLen = minOf(reader.totalSize, (65536 + 22).toLong()).toInt()
         val tail = reader.readAt(reader.totalSize - tailLen.toLong(), tailLen)
         val eocdSig = byteArrayOf(0x50, 0x4B, 0x05, 0x06)
@@ -195,7 +203,6 @@ object PayloadExtractor {
                     tail[locRel + 2] == 0x06.toByte() &&
                     tail[locRel + 3] == 0x07.toByte(),
             ) { "ZIP64 locator not found for large archive" }
-            // ZIP64 EOCD Locator: sig(4) + disk(4) + z64_eocd_offset(8) + total_disks(4)
             val z64Offset = u64le(tail, locRel + 8)
             val z64 = reader.readAt(z64Offset, 56)
             require(
@@ -230,8 +237,10 @@ object PayloadExtractor {
             pos = extraEnd + cmLen
 
             if (name != targetName) continue
-            require(compMethod == ZipEntry.STORED) {
-                "$targetName uses compression method $compMethod; expected ZIP_STORED (0)"
+            if (requireStored) {
+                require(compMethod == ZipEntry.STORED) {
+                    "$targetName uses compression method $compMethod; expected ZIP_STORED (0)"
+                }
             }
 
             if (uncompSize == 0xFFFFFFFFL || compSize == 0xFFFFFFFFL || localOff == 0xFFFFFFFFL) {
@@ -264,9 +273,33 @@ object PayloadExtractor {
             ) { "Invalid Local File Header for $targetName" }
             val lfhFnLen = u16le(lfh, 26)
             val lfhExLen = u16le(lfh, 28)
-            return (localOff + 30L + lfhFnLen + lfhExLen) to uncompSize
+            return Triple(localOff + 30L + lfhFnLen + lfhExLen, if (compMethod == ZipEntry.STORED) uncompSize else compSize, compMethod)
         }
         throw IllegalStateException("'$targetName' not found inside OTA archive")
+    }
+
+    private fun findPayloadEntry(reader: HttpRangeReader, targetName: String = "payload.bin"): Pair<Long, Long> {
+        val (off, sz, _) = findZipEntryInfo(reader, targetName, requireStored = true)
+        return off to sz
+    }
+
+    fun readZipMetadata(url: String, timeoutMs: Int = 20000): Map<String, String> {
+        val reader = HttpRangeReader(url, timeoutMs = timeoutMs)
+        val (off, sz, method) = findZipEntryInfo(reader, "META-INF/com/android/metadata", requireStored = false)
+        val raw = reader.readAt(off, sz.toInt())
+        val textBytes = when (method) {
+            ZipEntry.STORED -> raw
+            ZipEntry.DEFLATED -> InflaterInputStream(ByteArrayInputStream(raw), Inflater(true)).use { it.readBytes() }
+            else -> throw IllegalStateException("Unsupported metadata compression: $method")
+        }
+        val map = linkedMapOf<String, String>()
+        for (line in String(textBytes, Charsets.UTF_8).lineSequence()) {
+            val eq = line.indexOf('=')
+            if (eq > 0) {
+                map[line.substring(0, eq).trim()] = line.substring(eq + 1).trim()
+            }
+        }
+        return map
     }
 
     private fun parseExtent(raw: ByteArray): Extent {
@@ -399,6 +432,46 @@ object PayloadExtractor {
         else -> throw IllegalStateException("Unsupported incremental op: ${opName(opType)}")
     }
 
+    private fun readSrcExtents(oldRaf: RandomAccessFile, extents: List<Extent>, blockSize: Long): ByteArray {
+        var total = 0L
+        for (ext in extents) total += ext.numBlocks * blockSize
+        val buf = ByteArray(total.toInt())
+        var pos = 0
+        for (ext in extents) {
+            val len = (ext.numBlocks * blockSize).toInt()
+            oldRaf.seek(ext.startBlock * blockSize)
+            oldRaf.readFully(buf, pos, len)
+            pos += len
+        }
+        return buf
+    }
+
+    private fun writeDstExtents(
+        raf: RandomAccessFile,
+        raw: ByteArray,
+        extents: List<Extent>,
+        blockSize: Long,
+        zeros: ByteArray,
+    ) {
+        var srcPos = 0
+        for (ext in extents) {
+            val chunkLen = (ext.numBlocks * blockSize).toInt()
+            raf.seek(ext.startBlock * blockSize)
+            val avail = (raw.size - srcPos).coerceAtLeast(0)
+            val writeLen = minOf(avail, chunkLen)
+            if (writeLen > 0) {
+                raf.write(raw, srcPos, writeLen)
+                srcPos += writeLen
+            }
+            var pad = chunkLen - writeLen
+            while (pad > 0) {
+                val z = minOf(pad, zeros.size)
+                raf.write(zeros, 0, z)
+                pad -= z
+            }
+        }
+    }
+
     fun extractPartitionToTemp(
         opened: OpenedPayload,
         partition: PartitionManifest,
@@ -408,19 +481,34 @@ object PayloadExtractor {
         onProgress: (ExtractProgress) -> Unit,
         onLog: (String, String, Boolean) -> Unit,
         isCancelled: () -> Boolean,
+        oldFile: File? = null,
+        stageLabel: String = "",
     ): File {
-        require(partition.extractableStandalone) {
-            "Partition '${partition.name}' uses incremental ops ${partition.opCounts}. " +
-                "Use a Full T-Card OTA or chain with payload-dumper-go --old."
+        if (!partition.extractableStandalone) {
+            require(oldFile != null && oldFile.isFile && partition.extractableWithOld) {
+                "Partition '${partition.name}' uses incremental ops ${partition.opCounts}. " +
+                    "Select the full chain to auto-patch from Base T-Card."
+            }
+            if (partition.oldSha256.isNotBlank()) {
+                val (_, oldHash) = oldFile.inputStream().use { StorageHelper.sha256OfStream(it) }
+                require(oldHash.equals(partition.oldSha256, ignoreCase = true)) {
+                    "Base image SHA-256 mismatch for ${partition.name}: expected ${partition.oldSha256}, got $oldHash"
+                }
+            }
         }
 
         if (!tempDir.exists()) tempDir.mkdirs()
-        val partFile = File(tempDir, "${partition.name}.img.part")
+        val suffix = if (stageLabel.isNotBlank()) "_${stageLabel.replace(Regex("[^a-zA-Z0-9]"), "")}" else ""
+        val partFile = File(tempDir, "${partition.name}${suffix}.img.part")
         if (partFile.exists()) partFile.delete()
 
         val blockSize = opened.manifest.blockSize.toLong()
         val totalDownloadEst = partition.totalDownloadBytes.coerceAtLeast(1L)
         var bytesDone = 0L
+        val prefix = if (stageLabel.isNotBlank()) "[$stageLabel] " else ""
+        val oldRaf = if (oldFile != null && partition.operations.any { it.opType == 4 || it.opType in DIFF_OPS }) {
+            RandomAccessFile(oldFile, "r")
+        } else null
 
         try {
             RandomAccessFile(partFile, "rw").use { raf ->
@@ -438,51 +526,66 @@ object PayloadExtractor {
                             opCount = partition.operations.size,
                             bytesDownloaded = bytesDone,
                             totalBytesEstimate = totalDownloadEst,
-                            statusText = "Extracting ${partition.name}.img (${idx + 1}/${partition.operations.size}) — ${opName(op.opType)}",
+                            statusText = "${prefix}${partition.name}.img (${idx + 1}/${partition.operations.size}) — ${opName(op.opType)}",
                         ),
                     )
 
-                    if (op.opType == 6 || op.opType == 7) {
-                        for (ext in op.dstExtents) {
-                            raf.seek(ext.startBlock * blockSize)
-                            var remaining = ext.numBlocks * blockSize
-                            while (remaining > 0L) {
-                                val chunk = minOf(remaining, zeros.size.toLong()).toInt()
-                                raf.write(zeros, 0, chunk)
-                                remaining -= chunk.toLong()
+                    when (op.opType) {
+                        6, 7 -> { // ZERO / DISCARD
+                            for (ext in op.dstExtents) {
+                                raf.seek(ext.startBlock * blockSize)
+                                var remaining = ext.numBlocks * blockSize
+                                while (remaining > 0L) {
+                                    val chunk = minOf(remaining, zeros.size.toLong()).toInt()
+                                    raf.write(zeros, 0, chunk)
+                                    remaining -= chunk.toLong()
+                                }
                             }
                         }
-                    } else {
-                        val absOffset = opened.payloadBaseOffset + opened.manifest.dataOffset + op.dataOffset
-                        val blob = opened.reader.readAt(absOffset, op.dataLength.toInt())
-                        bytesDone += op.dataLength
-
-                        if (op.dataSha256.isNotEmpty()) {
-                            val got = MessageDigest.getInstance("SHA-256").digest(blob)
-                            if (!got.contentEquals(op.dataSha256)) {
-                                throw IllegalStateException(
-                                    "Blob SHA-256 mismatch in ${partition.name} op #${idx + 1} (${opName(op.opType)})",
-                                )
+                        4 -> { // SOURCE_COPY
+                            val srcBytes = readSrcExtents(oldRaf!!, op.srcExtents, blockSize)
+                            if (op.srcSha256.isNotEmpty()) {
+                                val gotSrc = MessageDigest.getInstance("SHA-256").digest(srcBytes)
+                                if (!gotSrc.contentEquals(op.srcSha256)) {
+                                    throw IllegalStateException("SOURCE_COPY src_sha256 mismatch in ${partition.name} op #${idx + 1}")
+                                }
                             }
+                            writeDstExtents(raf, srcBytes, op.dstExtents, blockSize, zeros)
                         }
-
-                        val raw = decompressBlob(op.opType, blob)
-                        var srcPos = 0
-                        for (ext in op.dstExtents) {
-                            val chunkLen = (ext.numBlocks * blockSize).toInt()
-                            raf.seek(ext.startBlock * blockSize)
-                            val avail = (raw.size - srcPos).coerceAtLeast(0)
-                            val writeLen = minOf(avail, chunkLen)
-                            if (writeLen > 0) {
-                                raf.write(raw, srcPos, writeLen)
-                                srcPos += writeLen
+                        in DIFF_OPS -> { // BSDIFF, SOURCE_BSDIFF, BROTLI_BSDIFF
+                            val srcBytes = readSrcExtents(oldRaf!!, op.srcExtents, blockSize)
+                            if (op.srcSha256.isNotEmpty()) {
+                                val gotSrc = MessageDigest.getInstance("SHA-256").digest(srcBytes)
+                                if (!gotSrc.contentEquals(op.srcSha256)) {
+                                    throw IllegalStateException("${opName(op.opType)} src_sha256 mismatch in ${partition.name} op #${idx + 1}")
+                                }
                             }
-                            var pad = chunkLen - writeLen
-                            while (pad > 0) {
-                                val z = minOf(pad, zeros.size)
-                                raf.write(zeros, 0, z)
-                                pad -= z
+                            val absOffset = opened.payloadBaseOffset + opened.manifest.dataOffset + op.dataOffset
+                            val blob = opened.reader.readAt(absOffset, op.dataLength.toInt())
+                            bytesDone += op.dataLength
+                            if (op.dataSha256.isNotEmpty()) {
+                                val got = MessageDigest.getInstance("SHA-256").digest(blob)
+                                if (!got.contentEquals(op.dataSha256)) {
+                                    throw IllegalStateException("Blob SHA-256 mismatch in ${partition.name} op #${idx + 1} (${opName(op.opType)})")
+                                }
                             }
+                            val patched = BsdiffPatcher.apply(srcBytes, blob)
+                            writeDstExtents(raf, patched, op.dstExtents, blockSize, zeros)
+                        }
+                        else -> {
+                            val absOffset = opened.payloadBaseOffset + opened.manifest.dataOffset + op.dataOffset
+                            val blob = opened.reader.readAt(absOffset, op.dataLength.toInt())
+                            bytesDone += op.dataLength
+                            if (op.dataSha256.isNotEmpty()) {
+                                val got = MessageDigest.getInstance("SHA-256").digest(blob)
+                                if (!got.contentEquals(op.dataSha256)) {
+                                    throw IllegalStateException(
+                                        "Blob SHA-256 mismatch in ${partition.name} op #${idx + 1} (${opName(op.opType)})",
+                                    )
+                                }
+                            }
+                            val raw = decompressBlob(op.opType, blob)
+                            writeDstExtents(raf, raw, op.dstExtents, blockSize, zeros)
                         }
                     }
                 }
@@ -509,7 +612,7 @@ object PayloadExtractor {
                     opCount = partition.operations.size,
                     bytesDownloaded = bytesDone,
                     totalBytesEstimate = totalDownloadEst,
-                    statusText = "Verifying SHA-256 of ${partition.name}.img…",
+                    statusText = "${prefix}Verifying SHA-256 of ${partition.name}.img…",
                 ),
             )
 
@@ -522,13 +625,74 @@ object PayloadExtractor {
 
             onLog(
                 "VERIFY",
-                "PASS ${partition.name}.img (${formatBytes(actualSize)}) sha256=${actualHash.take(16)}…",
+                "${prefix}PASS ${partition.name}.img (${formatBytes(actualSize)}) sha256=${actualHash.take(16)}…",
                 false,
             )
             return partFile
         } catch (e: Exception) {
             if (partFile.exists()) partFile.delete()
-            onLog("VERIFY", "ABORT ${partition.name}.img: ${e.message} (temp file deleted)", true)
+            onLog("VERIFY", "${prefix}ABORT ${partition.name}.img: ${e.message} (temp file deleted)", true)
+            throw e
+        } finally {
+            runCatching { oldRaf?.close() }
+        }
+    }
+
+    /**
+     * Chain-extract a partition across [Base FULL, Delta 1, Delta 2, ...],
+     * verifying SHA-256 at every single hop and deleting intermediate files immediately.
+     */
+    fun extractChainedPartitionToTemp(
+        chainPayloads: List<OpenedPayload>,
+        partitionName: String,
+        tempDir: File,
+        partitionIndex: Int,
+        partitionCount: Int,
+        onProgress: (ExtractProgress) -> Unit,
+        onLog: (String, String, Boolean) -> Unit,
+        isCancelled: () -> Boolean,
+    ): File {
+        require(chainPayloads.isNotEmpty()) { "Empty OTA chain" }
+        val latestOpened = chainPayloads.last()
+        val latestPart = latestOpened.manifest.partitions.firstOrNull { it.name == partitionName }
+            ?: throw IllegalStateException("Partition '$partitionName' missing in latest hop")
+        if (latestPart.extractableStandalone || chainPayloads.size == 1) {
+            return extractPartitionToTemp(
+                opened = latestOpened,
+                partition = latestPart,
+                tempDir = tempDir,
+                partitionIndex = partitionIndex,
+                partitionCount = partitionCount,
+                onProgress = onProgress,
+                onLog = onLog,
+                isCancelled = isCancelled,
+            )
+        }
+
+        var prevFile: File? = null
+        try {
+            for ((hopIdx, opened) in chainPayloads.withIndex()) {
+                val part = opened.manifest.partitions.firstOrNull { it.name == partitionName }
+                    ?: throw IllegalStateException("Partition '$partitionName' missing at hop $hopIdx")
+                val label = if (hopIdx == 0) "Base" else "Hop$hopIdx"
+                val nextFile = extractPartitionToTemp(
+                    opened = opened,
+                    partition = part,
+                    tempDir = tempDir,
+                    partitionIndex = partitionIndex,
+                    partitionCount = partitionCount,
+                    onProgress = onProgress,
+                    onLog = onLog,
+                    isCancelled = isCancelled,
+                    oldFile = prevFile,
+                    stageLabel = label,
+                )
+                prevFile?.delete()
+                prevFile = nextFile
+            }
+            return prevFile!!
+        } catch (e: Exception) {
+            prevFile?.delete()
             throw e
         }
     }

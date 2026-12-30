@@ -21,8 +21,8 @@ android {
         applicationId = "io.github.transsionota.finder"
         minSdk = 26
         targetSdk = 35
-        versionCode = 8
-        versionName = "1.4.0"
+        versionCode = 9
+        versionName = "1.5.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
@@ -89,8 +89,9 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 
-    // Payload CrAU v2 decompressors (BZ2, XZ, ZSTD)
+    // Payload CrAU v2 decompressors (BZ2, XZ, ZSTD, Brotli for BROTLI_BSDIFF)
     implementation("org.apache.commons:commons-compress:1.21")
     implementation("org.tukaani:xz:1.10")
     implementation("com.github.luben:zstd-jni:1.5.6-8@aar")
+    implementation("org.brotli:dec:0.1.2")
 }

@@ -3,6 +3,10 @@ package io.github.transsionota.finder.core
 import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Direct Google Android Check-in Protobuf client.
@@ -54,6 +58,141 @@ object CheckinClient {
         ProtoWire.writeVarintField(reqOut, 20, 0L)
         ProtoWire.writeVarintField(reqOut, 22, 0L)
         return reqOut.toByteArray()
+    }
+
+    /**
+     * Follow Full T-Card -> Incremental Hop 1 -> Hop 2 -> ...
+     * Uses parallel fresh android_id=0 probes per delta hop to catch small staged rollouts.
+     */
+    fun resolveOtaChain(
+        baseProfile: DeviceProfile,
+        existingChain: List<OtaChainHop> = emptyList(),
+        maxHops: Int = 6,
+        probesPerHop: Int = 24,
+        workers: Int = 6,
+        timeoutMs: Int = 18000,
+        onLog: (String, String, Boolean) -> Unit = { _, _, _ -> },
+        onHopFound: (OtaChainHop) -> Unit = {},
+        onLiveStatus: (stageIndex: Int, subtitle: String, realFraction: Float?) -> Unit = { _, _, _ -> },
+    ): List<OtaChainHop> {
+        val chain = existingChain.toMutableList()
+        val seenUrls = chain.mapTo(linkedSetOf()) { it.url }
+
+        var curProfile = if (chain.isEmpty()) {
+            baseProfile
+        } else {
+            val last = chain.last()
+            if (last.postBuild.isBlank() || last.postTimestamp <= 0L) return chain
+            baseProfile.copy(
+                fingerprint = last.postBuild,
+                timestamp = last.postTimestamp,
+                sdkVersion = if (last.postSdkLevel > 0) last.postSdkLevel else baseProfile.sdkVersion,
+            )
+        }
+
+        val startHop = chain.size
+        val pool = Executors.newFixedThreadPool(workers.coerceIn(1, 8))
+        try {
+            for (hop in startHop until (startHop + maxHops)) {
+                val hit: CheckinResult? = if (hop == 0) {
+                    onLiveStatus(2, "Querying Google Check-in (${curProfile.product})…", null)
+                    val res = sendCheckin(curProfile, timeoutMs = timeoutMs, onLog = onLog)
+                    if (res.hasUpdate) res else null
+                } else {
+                    onLiveStatus(
+                        2,
+                        "Checking delta hop $hop (0/$probesPerHop staged probes)…",
+                        0f,
+                    )
+                    onLog(
+                        "CHAIN",
+                        "Hop $hop: probing ${curProfile.product} up to $probesPerHop× (staged rollout check)…",
+                        false,
+                    )
+                    val foundRef = AtomicReference<CheckinResult?>(null)
+                    val doneCount = AtomicInteger(0)
+                    val cancelled = AtomicBoolean(false)
+                    var remaining = probesPerHop
+                    while (remaining > 0 && foundRef.get() == null) {
+                        val batch = minOf(workers, remaining)
+                        remaining -= batch
+                        val futures = (0 until batch).map {
+                            pool.submit {
+                                if (cancelled.get()) return@submit
+                                try {
+                                    val r = sendCheckin(
+                                        curProfile,
+                                        timeoutMs = timeoutMs,
+                                        onLog = { _, _, _ -> }, // avoid spamming 24x logs per hop
+                                    )
+                                    val n = doneCount.incrementAndGet()
+                                    onLiveStatus(
+                                        2,
+                                        "Checking delta hop $hop ($n/$probesPerHop probes)…",
+                                        (n.toFloat() / probesPerHop.toFloat()).coerceIn(0f, 1f),
+                                    )
+                                    if (r.hasUpdate && foundRef.compareAndSet(null, r)) {
+                                        cancelled.set(true)
+                                    }
+                                } catch (_: Exception) {
+                                    val n = doneCount.incrementAndGet()
+                                    onLiveStatus(
+                                        2,
+                                        "Checking delta hop $hop ($n/$probesPerHop probes)…",
+                                        (n.toFloat() / probesPerHop.toFloat()).coerceIn(0f, 1f),
+                                    )
+                                }
+                            }
+                        }
+                        futures.forEach { runCatching { it.get() } }
+                    }
+                    foundRef.get()?.also { r ->
+                        onLog("CHAIN", "Hop $hop HIT on probe ${doneCount.get()}: ${r.updateTitle} (${r.updateSize})", false)
+                    } ?: run {
+                        onLog("CHAIN", "Hop $hop: no newer build after ${doneCount.get()} probes", false)
+                        null
+                    }
+                }
+
+                if (hit == null) break
+                val url = hit.primaryUrl
+                if (url.isBlank() || !seenUrls.add(url)) break
+
+                onLiveStatus(3, "Reading hop $hop metadata…", null)
+                val meta = runCatching { PayloadExtractor.readZipMetadata(url, timeoutMs = timeoutMs) }.getOrDefault(emptyMap())
+                val postBuild = meta["post-build"].orEmpty()
+                val postTs = meta["post-timestamp"]?.toLongOrNull() ?: 0L
+                val postSdk = meta["post-sdk-level"]?.toIntOrNull() ?: curProfile.sdkVersion
+                val preBuild = meta["pre-build"].orEmpty()
+                val isDelta = preBuild.isNotBlank() || (hop > 0 && !hit.updateTitle.contains("Tcard", ignoreCase = true))
+
+                val hopEntry = OtaChainHop(
+                    hop = hop,
+                    isIncremental = isDelta,
+                    title = hit.updateTitle,
+                    size = hit.updateSize,
+                    url = url,
+                    postBuild = postBuild,
+                    postTimestamp = postTs,
+                    postSdkLevel = postSdk,
+                    postOsVersion = meta["post-osversion"].orEmpty(),
+                    securityPatch = meta["post-security-patch-level"].orEmpty(),
+                    preBuild = preBuild,
+                )
+                chain.add(hopEntry)
+                onHopFound(hopEntry)
+
+                if (postBuild.isBlank() || postTs <= 0L) break
+                curProfile = baseProfile.copy(
+                    fingerprint = postBuild,
+                    timestamp = postTs,
+                    sdkVersion = postSdk,
+                )
+            }
+        } finally {
+            pool.shutdownNow()
+        }
+        return chain
     }
 
     fun sendCheckin(

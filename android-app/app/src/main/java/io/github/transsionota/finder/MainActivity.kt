@@ -34,12 +34,15 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -132,6 +135,7 @@ private fun TranssionOtaApp(controller: MainController) {
 
     var showSettings by remember { mutableStateOf(false) }
     var showCustomDialog by remember { mutableStateOf(false) }
+    var dismissedUpdateTag by remember { mutableStateOf("") }
     var showIntro by remember { mutableStateOf(true) }
     var introPlayId by remember { mutableIntStateOf(0) }
     var outroProgress by remember { mutableFloatStateOf(1f) }
@@ -272,9 +276,11 @@ private fun TranssionOtaApp(controller: MainController) {
                                 onApplyCustomRegion = { controller.applyCustomRegionOnHome(it) },
                                 onSetVersionMode = { controller.setVersionMode(it) },
                                 onCheckUpdate = { controller.checkForUpdates() },
+                                onDeepScan = { controller.deepScanChain() },
                                 onCopyLink = { url -> copyText(context, "OTA URL", url, "Link copied") },
                                 onDownloadFullOta = { url, title -> controller.downloadFullOta(url, title) },
                                 onExtractImages = { url -> controller.inspectOta(url, openPartitionsTab = true) },
+                                onExtractChain = { urls, title -> controller.inspectOta(urls.lastOrNull(), openPartitionsTab = true, chainUrls = urls, buildTitleOverride = title) },
                             )
 
                             AppTab.DEVICES -> DevicesScreen(
@@ -335,7 +341,7 @@ private fun TranssionOtaApp(controller: MainController) {
             // Real-time Liquid Glass progress overlay (ZERO fake loops — real bytes & real events only!)
             OtaLoadingOverlay(
                 visible = state.isChecking || state.isInspecting,
-                title = if (state.isInspecting) "Reading Firmware Manifest" else "Checking Full T-Card OTA",
+                title = if (state.isInspecting) "Reading Firmware Manifest" else "Checking Latest OTA & Chain",
                 subtitle = state.loadingSubtitle,
                 stageIndex = state.loadingStageIndex,
                 realProgressFraction = state.loadingProgressFraction,
@@ -444,6 +450,46 @@ private fun TranssionOtaApp(controller: MainController) {
                 result = vr,
                 onCopySha = { sha -> copyText(context, "SHA-256", sha, "SHA-256 copied") },
                 onDismiss = { controller.dismissVerifyResult() },
+            )
+        }
+
+        // Automatic update pop-up on launch when a newer GitHub Release is available
+        val availUpdate = state.appUpdateState as? AppUpdateState.Available
+        if (availUpdate != null && !showIntro && !showSettings && dismissedUpdateTag != availUpdate.tag) {
+            AlertDialog(
+                onDismissRequest = { dismissedUpdateTag = availUpdate.tag },
+                containerColor = colors.surfaceSolid,
+                titleContentColor = colors.text,
+                textContentColor = colors.muted,
+                title = { Text("Update Available · ${availUpdate.tag}") },
+                text = {
+                    val body = availUpdate.notes.trim().take(360).ifBlank {
+                        "A newer version (${availUpdate.tag}) of Transsion OTA Finder is ready on GitHub."
+                    }
+                    Text(body)
+                },
+                dismissButton = {
+                    TextButton(onClick = { dismissedUpdateTag = availUpdate.tag }) {
+                        Text("Later", color = colors.muted)
+                    }
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            dismissedUpdateTag = availUpdate.tag
+                            if (availUpdate.apkUrl != null) {
+                                controller.downloadAppUpdate(availUpdate)
+                                showSettings = true
+                            } else {
+                                runCatching {
+                                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(availUpdate.htmlUrl)))
+                                }
+                            }
+                        },
+                    ) {
+                        Text(if (availUpdate.apkUrl != null) "Update Now" else "View Release")
+                    }
+                },
             )
         }
         }

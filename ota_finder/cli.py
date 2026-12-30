@@ -176,6 +176,43 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         reader.close()
 
 
+def cmd_chain(args: argparse.Namespace) -> int:
+    profile = _build_profile_from_args(args)
+    chain = checkin.resolve_ota_chain(
+        profile,
+        max_hops=args.max_hops,
+        probes_per_hop=args.probes,
+        workers=args.workers,
+        timeout=args.timeout,
+        on_status=(None if args.json else lambda msg: print(f"  {msg}")),
+    )
+    if args.json:
+        print(json.dumps({"hops": len(chain), "chain": chain}, indent=2))
+        return 0
+    if not chain:
+        print("No OTA chain found for this profile.")
+        return 1
+    print(f"\n=== OTA CHAIN ({len(chain)} hop(s)) ===")
+    for item in chain:
+        kind = "DELTA" if item["is_incremental"] else "FULL"
+        print(f"  [{item['hop']}] {kind:<5} | {item['title']} ({item['size']}) patch={item['security_patch']}")
+        print(f"      URL: {item['url']}")
+    if args.extract:
+        parts = [p.strip() for p in args.extract.split(",") if p.strip()]
+        out_dir = args.out or "out_latest"
+        print(f"\n=== EXTRACTING LATEST ({parts}) VIA CHAIN ===")
+        res = pld.extract_partition_chain(
+            [c["url"] for c in chain],
+            out_dir,
+            parts,
+            timeout=args.timeout,
+            on_status=lambda m: print(f"  {m}"),
+        )
+        for name, info in res.items():
+            print(f"  OK {name}.img ({_format_bytes(int(info['size']))}) sha256={info['sha256']}")
+    return 0
+
+
 def cmd_extract(args: argparse.Namespace) -> int:
     parts = [p.strip() for p in args.partitions.split(",") if p.strip()]
     if not parts:
@@ -325,6 +362,35 @@ def build_parser() -> argparse.ArgumentParser:
     p_ins.add_argument("--timeout", type=int, default=60, help="HTTP timeout (seconds)")
     p_ins.add_argument("--json", action="store_true", help="Output JSON")
     p_ins.set_defaults(func=cmd_inspect)
+
+    p_chain = sub.add_parser("chain", help="Follow FULL -> DELTA incremental chain with staged-rollout probing")
+    p_chain.add_argument("--from-adb", action="store_true", help="Read profile from connected ADB device")
+    p_chain.add_argument("--serial", help="ADB device serial")
+    p_chain.add_argument("--profile", help="Path to device profile JSON")
+    p_chain.add_argument("--fingerprint", help="ro.build.fingerprint")
+    p_chain.add_argument("--brand", help="ro.product.brand")
+    p_chain.add_argument("--manufacturer", help="ro.product.manufacturer")
+    p_chain.add_argument("--model", help="ro.product.model")
+    p_chain.add_argument("--device", help="ro.product.device")
+    p_chain.add_argument("--product", help="ro.product.name")
+    p_chain.add_argument("--build-id", dest="build_id", help="ro.build.display.id")
+    p_chain.add_argument("--sdk", type=int, help="ro.build.version.sdk")
+    p_chain.add_argument("--timestamp", type=int, default=1672531200, help="Base timestamp (default 2023-01-01)")
+    p_chain.add_argument("--gms-version", dest="gms_version", type=int, help="GMS versionCode")
+    p_chain.add_argument("--device-serial", dest="device_serial", help="Optional hardware serial")
+    p_chain.add_argument("--imei", help="Optional IMEI")
+    p_chain.add_argument("--android-id", dest="android_id", type=int, help="Existing Android ID")
+    p_chain.add_argument("--security-token", dest="security_token", type=int, help="Existing security token")
+    p_chain.add_argument("--locale", help="Locale (default en_US)")
+    p_chain.add_argument("--timezone", help="Timezone (default Asia/Kolkata)")
+    p_chain.add_argument("--max-hops", dest="max_hops", type=int, default=6)
+    p_chain.add_argument("--probes", type=int, default=24, help="Random android_id=0 probes per delta hop")
+    p_chain.add_argument("--workers", type=int, default=6, help="Concurrent probes per hop")
+    p_chain.add_argument("--extract", help="Comma-separated partitions to extract from latest build")
+    p_chain.add_argument("-o", "--out", help="Output directory for --extract")
+    p_chain.add_argument("--timeout", type=int, default=30, help="HTTP timeout (seconds)")
+    p_chain.add_argument("--json", action="store_true", help="Output JSON")
+    p_chain.set_defaults(func=cmd_chain)
 
     p_ext = sub.add_parser("extract", help="Extract & SHA-256 verify partitions (boot, init_boot, etc.)")
     p_ext.add_argument("source", help="Path or HTTP(S) URL")

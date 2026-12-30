@@ -203,9 +203,11 @@ fun UpdatesScreen(
     onApplyCustomRegion: (String) -> Unit,
     onSetVersionMode: (VersionMode) -> Unit,
     onCheckUpdate: () -> Unit,
+    onDeepScan: () -> Unit,
     onCopyLink: (String) -> Unit,
     onDownloadFullOta: (String, String) -> Unit,
     onExtractImages: (String) -> Unit,
+    onExtractChain: (List<String>, String) -> Unit,
 ) {
     var changelogExpanded by remember { mutableStateOf(true) }
     var showModelPicker by remember { mutableStateOf(false) }
@@ -400,7 +402,7 @@ fun UpdatesScreen(
                                 )
                                 Spacer(Modifier.width(8.dp))
                                 Text(
-                                    text = if (state.versionMode == VersionMode.LATEST) "Check Latest Full OTA" else "Try Older Versions",
+                                    text = if (state.versionMode == VersionMode.LATEST) "Check Latest OTA" else "Try Older Versions",
                                     color = onAccentColor(colors.seed),
                                     fontWeight = FontWeight.SemiBold,
                                     fontSize = 15.sp,
@@ -491,8 +493,18 @@ fun UpdatesScreen(
             }
         }
 
-        // Clean Consumer OTA Result Card (with Extract Images + Download Full OTA + Copy Link!)
+        // Clean Consumer OTA Result Card (shows LATEST hop in chain + Extract Latest Images + Download + Copy Link!)
         if (res != null && res.hasUpdate) {
+            val latestHop = state.otaChain.lastOrNull()
+            val isChainLatestDelta = latestHop != null && latestHop.hop > 0
+            val heroTitle = latestHop?.title?.ifBlank { res.updateTitle } ?: res.updateTitle
+            val heroSize = latestHop?.size?.ifBlank { res.updateSize } ?: res.updateSize
+            val heroUrl = latestHop?.url?.ifBlank { res.primaryUrl } ?: res.primaryUrl
+            val heroDate = latestHop?.postTimestamp?.takeIf { it > 0L }?.let { formatUnixDate(it) }
+                ?: manifest?.let { formatUnixDate(it.maxTimestamp) }
+                ?: "Tap Extract Images"
+            val heroBorder = if (isChainLatestDelta) colors.pass else colors.seed
+
             item {
                 AnimatedVisibility(
                     visible = true,
@@ -501,30 +513,38 @@ fun UpdatesScreen(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .appCardSurface(colors, cardShape, borderTint = colors.seed)
+                            .appCardSurface(colors, cardShape, borderTint = heroBorder)
                             .padding(18.dp),
                     ) {
-                        val isFull = manifest?.isIncremental == false || (manifest == null && res.isFullHint)
+                        val isFull = !isChainLatestDelta && (manifest?.isIncremental == false || (manifest == null && res.isFullHint))
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             StatusPill(
                                 text = when {
+                                    isChainLatestDelta -> "LATEST · DELTA (Hop ${latestHop!!.hop})"
                                     manifest != null -> "${manifest.otaTypeLabel} OTA"
                                     res.isFullHint -> "FULL T-Card"
                                     else -> "OTA AVAILABLE"
                                 },
-                                bg = (if (isFull) colors.pass else colors.warn).copy(alpha = 0.18f),
-                                fg = if (isFull) colors.pass else colors.warn,
+                                bg = (if (isFull || isChainLatestDelta) colors.pass else colors.warn).copy(alpha = 0.18f),
+                                fg = if (isFull || isChainLatestDelta) colors.pass else colors.warn,
                             )
                             StatusPill(
                                 text = profile?.product ?: "Transsion",
                                 bg = colors.seed2.copy(alpha = 0.16f),
                                 fg = colors.seed2,
                             )
+                            if (!latestHop?.securityPatch.isNullOrBlank()) {
+                                StatusPill(
+                                    text = "Patch ${latestHop!!.securityPatch}",
+                                    bg = colors.surfaceSoft,
+                                    fg = colors.text,
+                                )
+                            }
                         }
 
                         Spacer(Modifier.height(12.dp))
                         Text(
-                            text = res.updateTitle.ifBlank { "Transsion OTA Package" },
+                            text = heroTitle.ifBlank { "Transsion OTA Package" },
                             style = MaterialTheme.typography.titleLarge,
                             color = colors.text,
                         )
@@ -533,13 +553,13 @@ fun UpdatesScreen(
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             InfoTile(
                                 label = "Package Size",
-                                value = res.updateSize.ifBlank { manifest?.let { formatBytes(it.archiveSize) } ?: "Check manifest" },
+                                value = heroSize.ifBlank { manifest?.let { formatBytes(it.archiveSize) } ?: "Check manifest" },
                                 colors = colors,
                                 modifier = Modifier.weight(1f),
                             )
                             InfoTile(
                                 label = "Build Date",
-                                value = manifest?.let { formatUnixDate(it.maxTimestamp) } ?: "Tap Extract Images",
+                                value = heroDate,
                                 colors = colors,
                                 modifier = Modifier.weight(1f),
                             )
@@ -547,25 +567,36 @@ fun UpdatesScreen(
 
                         Spacer(Modifier.height(16.dp))
 
-                        // Primary row: Extract Images (HTTP Range)
+                        // Primary row: Extract Images (auto-chains Base FULL -> Delta hops!)
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(48.dp)
                                 .appAccentSurface(colors, RoundedCornerShape(14.dp))
-                                .clickable { onExtractImages(res.primaryUrl) },
+                                .clickable {
+                                    if (isChainLatestDelta) {
+                                        onExtractChain(state.otaChain.map { it.url }, heroTitle)
+                                    } else {
+                                        onExtractImages(heroUrl)
+                                    }
+                                },
                             contentAlignment = Alignment.Center,
                         ) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Icon(AppIcons.Layers, contentDescription = null, tint = onAccentColor(colors.seed), modifier = Modifier.size(18.dp))
                                 Spacer(Modifier.width(8.dp))
-                                Text("Extract Images", color = onAccentColor(colors.seed), fontWeight = FontWeight.SemiBold, fontSize = 14.5.sp)
+                                Text(
+                                    text = if (isChainLatestDelta) "Extract Latest Images" else "Extract Images",
+                                    color = onAccentColor(colors.seed),
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 14.5.sp,
+                                )
                             }
                         }
 
                         Spacer(Modifier.height(10.dp))
 
-                        // Secondary row: Download Full OTA (.zip) + Copy Link
+                        // Secondary row: Download OTA (.zip) + Copy Link
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             Box(
                                 modifier = Modifier
@@ -574,13 +605,20 @@ fun UpdatesScreen(
                                     .clip(RoundedCornerShape(14.dp))
                                     .background(colors.surfaceSoft)
                                     .border(1.dp, colors.seed.copy(alpha = 0.55f), RoundedCornerShape(14.dp))
-                                    .clickable { onDownloadFullOta(res.primaryUrl, res.updateTitle) },
+                                    .clickable { onDownloadFullOta(heroUrl, heroTitle) },
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Icon(AppIcons.Package, contentDescription = null, tint = colors.seed, modifier = Modifier.size(17.dp))
                                     Spacer(Modifier.width(6.dp))
-                                    Text("Download Full OTA", color = colors.text, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, maxLines = 1, softWrap = false)
+                                    Text(
+                                        text = if (isChainLatestDelta) "Download Delta ZIP" else "Download Full OTA",
+                                        color = colors.text,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 13.sp,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                    )
                                 }
                             }
                             Box(
@@ -590,13 +628,102 @@ fun UpdatesScreen(
                                     .clip(RoundedCornerShape(14.dp))
                                     .background(colors.surfaceSoft)
                                     .border(1.dp, colors.border, RoundedCornerShape(14.dp))
-                                    .clickable { onCopyLink(res.primaryUrl) },
+                                    .clickable { onCopyLink(heroUrl) },
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Icon(AppIcons.Copy, contentDescription = null, tint = colors.muted, modifier = Modifier.size(16.dp))
                                     Spacer(Modifier.width(6.dp))
                                     Text("Copy Link", color = colors.text, fontWeight = FontWeight.Medium, fontSize = 13.sp, maxLines = 1, softWrap = false)
+                                }
+                            }
+                        }
+
+                        // Deep Scan button for small staged rollouts (e.g. ~7% rollout buckets)
+                        if (state.otaChain.isNotEmpty() && !state.isChecking) {
+                            Spacer(Modifier.height(10.dp))
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(38.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(colors.surfaceSoft.copy(alpha = 0.7f))
+                                    .border(1.dp, colors.border.copy(alpha = 0.65f), RoundedCornerShape(12.dp))
+                                    .clickable { onDeepScan() },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = "Deep Scan for Staged Rollouts (60×)",
+                                    color = colors.seed2,
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Update Chain Timeline Card (shows Full Base -> Delta Hop 1 -> Delta Hop 2...)
+            if (state.otaChain.size > 1) {
+                item {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .appCardSurface(colors, cardShape)
+                            .padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Text(
+                            text = "Update Chain (${state.otaChain.size} hops)",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = colors.text,
+                        )
+                        state.otaChain.forEachIndexed { idx, hop ->
+                            val isLatest = idx == state.otaChain.lastIndex
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(colors.surfaceSoft)
+                                    .border(
+                                        1.dp,
+                                        if (isLatest) colors.pass.copy(alpha = 0.65f) else colors.border.copy(alpha = 0.5f),
+                                        RoundedCornerShape(14.dp),
+                                    )
+                                    .padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    StatusPill(
+                                        text = if (hop.hop == 0) "BASE · FULL" else "HOP ${hop.hop} · DELTA",
+                                        bg = (if (hop.hop == 0) colors.seed2 else colors.warn).copy(alpha = 0.18f),
+                                        fg = if (hop.hop == 0) colors.seed2 else colors.warn,
+                                    )
+                                    if (isLatest) {
+                                        StatusPill("LATEST", colors.pass.copy(alpha = 0.18f), colors.pass)
+                                    }
+                                    if (hop.size.isNotBlank()) {
+                                        StatusPill(hop.size, colors.surfaceSolid, colors.text)
+                                    }
+                                    if (hop.securityPatch.isNotBlank()) {
+                                        StatusPill(hop.securityPatch, colors.surfaceSolid, colors.muted)
+                                    }
+                                }
+                                Text(hop.title, style = MaterialTheme.typography.labelMedium, color = colors.text)
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    TextButton(
+                                        onClick = {
+                                            val slice = state.otaChain.take(idx + 1).map { it.url }
+                                            onExtractChain(slice, hop.title)
+                                        },
+                                    ) { Text("Extract", color = colors.seed) }
+                                    TextButton(onClick = { onDownloadFullOta(hop.url, hop.title) }) {
+                                        Text("Download", color = colors.text)
+                                    }
+                                    TextButton(onClick = { onCopyLink(hop.url) }) {
+                                        Text("Copy", color = colors.muted)
+                                    }
                                 }
                             }
                         }
@@ -619,7 +746,11 @@ fun UpdatesScreen(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Text("What's New", style = MaterialTheme.typography.titleMedium, color = colors.text)
+                            Text(
+                                text = if (state.otaChain.size > 1) "Base Build Notes" else "What's New",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = colors.text,
+                            )
                             Text(if (changelogExpanded) "Hide" else "Show", style = MaterialTheme.typography.labelMedium, color = colors.seed)
                         }
                         AnimatedVisibility(visible = changelogExpanded, enter = fadeIn() + expandVertically(), exit = fadeOut() + shrinkVertically()) {
@@ -882,12 +1013,13 @@ fun PartitionsScreen(
                     TextButton(onClick = onVerifyLocalFile) { Text("Verify .img", color = colors.seed) }
                 }
                 if (manifest != null) {
+                    val isChain = state.activeChainUrls.size > 1
                     Spacer(Modifier.height(6.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         StatusPill(
-                            text = manifest.otaTypeLabel,
-                            bg = (if (!manifest.isIncremental) colors.pass else colors.warn).copy(alpha = 0.18f),
-                            fg = if (!manifest.isIncremental) colors.pass else colors.warn,
+                            text = if (isChain) "CHAIN · ${state.activeChainUrls.size} hops" else manifest.otaTypeLabel,
+                            bg = (if (isChain || !manifest.isIncremental) colors.pass else colors.warn).copy(alpha = 0.18f),
+                            fg = if (isChain || !manifest.isIncremental) colors.pass else colors.warn,
                         )
                         StatusPill("${manifest.partitions.size} images", colors.surfaceSoft, colors.text)
                         StatusPill("Read ${formatBytes(manifest.bytesFetchedForManifest)}", colors.seed2.copy(alpha = 0.18f), colors.seed2)
@@ -1027,6 +1159,8 @@ fun PartitionsScreen(
             }
 
             items(sortedParts, key = { it.name }) { part ->
+                val allowChain = state.activeChainUrls.size > 1
+                val canExtract = if (allowChain) part.extractableWithOld else part.extractableStandalone
                 val checked = part.name in state.selectedPartitions
                 Row(
                     modifier = Modifier
@@ -1040,11 +1174,11 @@ fun PartitionsScreen(
                                 else -> null
                             },
                         )
-                        .clickable(enabled = part.extractableStandalone) { onTogglePartition(part.name) }
+                        .clickable(enabled = canExtract) { onTogglePartition(part.name) }
                         .padding(horizontal = 10.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Checkbox(checked = checked, enabled = part.extractableStandalone, onCheckedChange = { onTogglePartition(part.name) })
+                    Checkbox(checked = checked, enabled = canExtract, onCheckedChange = { onTogglePartition(part.name) })
                     Column(modifier = Modifier.weight(1f)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(part.name, style = MaterialTheme.typography.titleMedium, color = colors.text)
@@ -1052,7 +1186,10 @@ fun PartitionsScreen(
                                 Spacer(Modifier.width(6.dp))
                                 StatusPill("ROOT", colors.seed2.copy(alpha = 0.18f), colors.seed2)
                             }
-                            if (!part.extractableStandalone) {
+                            if (!part.extractableStandalone && allowChain && part.extractableWithOld) {
+                                Spacer(Modifier.width(6.dp))
+                                StatusPill("CHAIN", colors.pass.copy(alpha = 0.18f), colors.pass)
+                            } else if (!canExtract) {
                                 Spacer(Modifier.width(6.dp))
                                 StatusPill("DIFF", colors.warn.copy(alpha = 0.18f), colors.warn)
                             }

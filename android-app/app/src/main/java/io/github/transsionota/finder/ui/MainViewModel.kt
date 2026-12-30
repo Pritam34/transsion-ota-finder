@@ -17,6 +17,7 @@ import io.github.transsionota.finder.core.DebugLogEntry
 import io.github.transsionota.finder.core.DeviceProfile
 import io.github.transsionota.finder.core.ExtractProgress
 import io.github.transsionota.finder.core.ExtractedPartitionResult
+import io.github.transsionota.finder.core.OtaChainHop
 import io.github.transsionota.finder.core.PayloadExtractor
 import io.github.transsionota.finder.core.PayloadManifest
 import io.github.transsionota.finder.core.PresetRepository
@@ -85,6 +86,9 @@ data class AppUiState(
     val isChecking: Boolean = false,
     val checkinError: String? = null,
     val checkinResult: CheckinResult? = null,
+    val otaChain: List<OtaChainHop> = emptyList(),
+    val activeChainUrls: List<String> = emptyList(),
+    val activeBuildTitle: String = "",
     val olderCandidates: List<OlderBuildCandidate> = emptyList(),
     val olderSearchNote: String? = null,
     val catalogMatch: CatalogMatch? = null,
@@ -135,6 +139,9 @@ class MainController(private val app: Application) {
 
     @Volatile
     private var lastOpenedPayload: PayloadExtractor.OpenedPayload? = null
+
+    @Volatile
+    private var lastChainPayloads: List<PayloadExtractor.OpenedPayload> = emptyList()
 
     @Volatile
     private var lastOpenedUrl: String = ""
@@ -377,6 +384,7 @@ class MainController(private val app: Application) {
             prefs.edit().putString("selected_product", firstRegion.product).apply()
         }
         lastOpenedPayload = null
+        lastChainPayloads = emptyList()
         lastOpenedUrl = ""
         _state.update {
             it.copy(
@@ -386,6 +394,9 @@ class MainController(private val app: Application) {
                 customRegionSuffix = "",
                 activeProfile = profile,
                 checkinResult = null,
+                otaChain = emptyList(),
+                activeChainUrls = emptyList(),
+                activeBuildTitle = "",
                 checkinError = null,
                 olderCandidates = emptyList(),
                 olderSearchNote = null,
@@ -408,6 +419,7 @@ class MainController(private val app: Application) {
         val profile = PresetRepository.toProfile(preset, region)
         prefs.edit().putString("selected_product", region.product).apply()
         lastOpenedPayload = null
+        lastChainPayloads = emptyList()
         lastOpenedUrl = ""
         _state.update {
             it.copy(
@@ -417,6 +429,9 @@ class MainController(private val app: Application) {
                 customRegionSuffix = "",
                 activeProfile = profile,
                 checkinResult = null,
+                otaChain = emptyList(),
+                activeChainUrls = emptyList(),
+                activeBuildTitle = "",
                 checkinError = null,
                 olderCandidates = emptyList(),
                 olderSearchNote = null,
@@ -436,6 +451,7 @@ class MainController(private val app: Application) {
         val profile = PresetRepository.toProfile(preset, region)
         prefs.edit().putString("selected_product", region.product).apply()
         lastOpenedPayload = null
+        lastChainPayloads = emptyList()
         lastOpenedUrl = ""
         _state.update {
             it.copy(
@@ -443,6 +459,9 @@ class MainController(private val app: Application) {
                 customRegionSuffix = "",
                 activeProfile = profile,
                 checkinResult = null,
+                otaChain = emptyList(),
+                activeChainUrls = emptyList(),
+                activeBuildTitle = "",
                 checkinError = null,
                 olderCandidates = emptyList(),
                 olderSearchNote = null,
@@ -465,6 +484,7 @@ class MainController(private val app: Application) {
         val customRegion = RegionPreset(region = suffix, product = product)
         val profile = PresetRepository.toProfile(preset, customRegion).copy(isCustom = true)
         lastOpenedPayload = null
+        lastChainPayloads = emptyList()
         lastOpenedUrl = ""
         _state.update {
             it.copy(
@@ -472,6 +492,9 @@ class MainController(private val app: Application) {
                 customRegionSuffix = suffix,
                 activeProfile = profile,
                 checkinResult = null,
+                otaChain = emptyList(),
+                activeChainUrls = emptyList(),
+                activeBuildTitle = "",
                 checkinError = null,
                 olderCandidates = emptyList(),
                 olderSearchNote = null,
@@ -490,6 +513,7 @@ class MainController(private val app: Application) {
         val profile = PresetRepository.toProfile(preset, region)
         prefs.edit().putString("selected_product", region.product).apply()
         lastOpenedPayload = null
+        lastChainPayloads = emptyList()
         lastOpenedUrl = ""
         _state.update {
             it.copy(
@@ -500,6 +524,9 @@ class MainController(private val app: Application) {
                 activeProfile = profile,
                 activeTab = AppTab.UPDATES,
                 checkinResult = null,
+                otaChain = emptyList(),
+                activeChainUrls = emptyList(),
+                activeBuildTitle = "",
                 checkinError = null,
                 olderCandidates = emptyList(),
                 olderSearchNote = null,
@@ -593,27 +620,94 @@ class MainController(private val app: Application) {
                 }
 
                 if (mode == VersionMode.LATEST) {
-                    // 2) Live Google Check-in Protobuf query (latest Full T-Card OTA)
-                    _state.update { it.copy(loadingStageIndex = 2, loadingSubtitle = "Querying Google Check-in (${profile.product})…") }
-                    val res = CheckinClient.sendCheckin(profile, onLog = ::addLog)
+                    // 2) Live Google Check-in + automatic FULL -> DELTA chain resolution with staged-rollout probing
+                    _state.update {
+                        it.copy(
+                            loadingStageIndex = 2,
+                            loadingSubtitle = "Querying Google Check-in (${profile.product})…",
+                            otaChain = emptyList(),
+                        )
+                    }
+                    val baseRes = CheckinClient.sendCheckin(profile, onLog = ::addLog)
+                    _state.update {
+                        it.copy(
+                            checkinResult = baseRes,
+                            activeBuildTitle = baseRes.updateTitle,
+                            directOtaUrlInput = baseRes.primaryUrl.ifBlank { it.directOtaUrlInput },
+                        )
+                    }
+
+                    var finalChain = emptyList<OtaChainHop>()
+                    if (baseRes.hasUpdate) {
+                        val baseMeta = runCatching {
+                            PayloadExtractor.readZipMetadata(baseRes.primaryUrl, timeoutMs = 20000)
+                        }.getOrDefault(emptyMap())
+                        val hop0 = OtaChainHop(
+                            hop = 0,
+                            isIncremental = baseMeta["pre-build"].orEmpty().isNotBlank(),
+                            title = baseRes.updateTitle,
+                            size = baseRes.updateSize,
+                            url = baseRes.primaryUrl,
+                            postBuild = baseMeta["post-build"].orEmpty(),
+                            postTimestamp = baseMeta["post-timestamp"]?.toLongOrNull() ?: 0L,
+                            postSdkLevel = baseMeta["post-sdk-level"]?.toIntOrNull() ?: profile.sdkVersion,
+                            postOsVersion = baseMeta["post-osversion"].orEmpty(),
+                            securityPatch = baseMeta["post-security-patch-level"].orEmpty(),
+                            preBuild = baseMeta["pre-build"].orEmpty(),
+                        )
+                        _state.update { it.copy(otaChain = listOf(hop0)) }
+                        finalChain = CheckinClient.resolveOtaChain(
+                            baseProfile = profile,
+                            existingChain = listOf(hop0),
+                            maxHops = 6,
+                            probesPerHop = 24,
+                            workers = 6,
+                            onLog = ::addLog,
+                            onHopFound = { hop ->
+                                _state.update { s ->
+                                    s.copy(
+                                        otaChain = s.otaChain + hop,
+                                        activeBuildTitle = hop.title.ifBlank { s.activeBuildTitle },
+                                        directOtaUrlInput = hop.url.ifBlank { s.directOtaUrlInput },
+                                    )
+                                }
+                            },
+                            onLiveStatus = { stage, subtitle, frac ->
+                                _state.update {
+                                    it.copy(
+                                        loadingStageIndex = stage,
+                                        loadingSubtitle = subtitle,
+                                        loadingProgressFraction = frac,
+                                    )
+                                }
+                            },
+                        )
+                    }
+
+                    val latestHop = finalChain.lastOrNull()
                     _state.update {
                         it.copy(
                             loadingStageIndex = 3,
                             isChecking = false,
-                            checkinResult = res,
-                            directOtaUrlInput = res.primaryUrl.ifBlank { it.directOtaUrlInput },
+                            otaChain = finalChain,
+                            activeBuildTitle = latestHop?.title?.ifBlank { baseRes.updateTitle } ?: baseRes.updateTitle,
+                            directOtaUrlInput = latestHop?.url?.ifBlank { baseRes.primaryUrl } ?: it.directOtaUrlInput,
                         )
                     }
+                    if (finalChain.size > 1) {
+                        _toast.tryEmit("Found latest delta build (Hop ${finalChain.size - 1})!")
+                    }
 
-                    // 3) Re-check GitHub catalog with the exact live update_title if configured
-                    if (catUrl.isNotBlank() && res.updateTitle.isNotBlank()) {
+                    // 3) Re-check GitHub catalog with the latest build title if configured
+                    val catTitle = latestHop?.title?.ifBlank { baseRes.updateTitle } ?: baseRes.updateTitle
+                    if (catUrl.isNotBlank() && catTitle.isNotBlank()) {
                         runCatching {
                             CatalogClient.lookup(
                                 catalogUrl = catUrl,
                                 brand = profile.brand,
                                 model = profile.model,
                                 device = profile.device,
-                                buildId = res.updateTitle,
+                                buildId = catTitle,
                                 onLog = ::addLog,
                             )
                         }.onSuccess { match ->
@@ -718,58 +812,154 @@ class MainController(private val app: Application) {
         }
     }
 
-    fun inspectOta(urlOverride: String? = null, openPartitionsTab: Boolean = true) {
-        val url = (urlOverride ?: _state.value.checkinResult?.primaryUrl ?: _state.value.directOtaUrlInput).trim()
-        if (!url.startsWith("http://") && !url.startsWith("https://")) {
+    fun deepScanChain() {
+        val snap = _state.value
+        val profile = snap.activeProfile ?: return
+        if (snap.isChecking || snap.otaChain.isEmpty()) return
+        _state.update {
+            it.copy(
+                isChecking = true,
+                loadingStageIndex = 2,
+                loadingSubtitle = "Deep scanning for staged updates (60×)…",
+                loadingProgressFraction = 0f,
+                checkinError = null,
+            )
+        }
+        scope.launch {
+            try {
+                val beforeCount = snap.otaChain.size
+                val updated = CheckinClient.resolveOtaChain(
+                    baseProfile = profile,
+                    existingChain = snap.otaChain,
+                    maxHops = 5,
+                    probesPerHop = 60,
+                    workers = 6,
+                    onLog = ::addLog,
+                    onHopFound = { hop ->
+                        _state.update { s ->
+                            s.copy(
+                                otaChain = s.otaChain + hop,
+                                activeBuildTitle = hop.title.ifBlank { s.activeBuildTitle },
+                                directOtaUrlInput = hop.url.ifBlank { s.directOtaUrlInput },
+                            )
+                        }
+                    },
+                    onLiveStatus = { stage, subtitle, frac ->
+                        _state.update {
+                            it.copy(
+                                loadingStageIndex = stage,
+                                loadingSubtitle = subtitle,
+                                loadingProgressFraction = frac,
+                            )
+                        }
+                    },
+                )
+                val latestHop = updated.lastOrNull()
+                _state.update {
+                    it.copy(
+                        isChecking = false,
+                        otaChain = updated,
+                        activeBuildTitle = latestHop?.title?.ifBlank { it.activeBuildTitle } ?: it.activeBuildTitle,
+                        directOtaUrlInput = latestHop?.url?.ifBlank { it.directOtaUrlInput } ?: it.directOtaUrlInput,
+                    )
+                }
+                if (updated.size > beforeCount) {
+                    _toast.tryEmit("Deep scan caught ${updated.size - beforeCount} newer build(s)!")
+                } else {
+                    _toast.tryEmit("Already on the latest build (${updated.lastOrNull()?.title?.take(28) ?: ""})")
+                }
+            } catch (e: Exception) {
+                addLog("CHAIN", "Deep scan failed: ${e.message}", isError = true)
+                _state.update { it.copy(isChecking = false) }
+                _toast.tryEmit("Deep scan failed: ${e.message}")
+            }
+        }
+    }
+
+    fun inspectOta(
+        urlOverride: String? = null,
+        openPartitionsTab: Boolean = true,
+        chainUrls: List<String> = emptyList(),
+        buildTitleOverride: String = "",
+    ) {
+        val urlsToInspect = if (chainUrls.isNotEmpty()) {
+            chainUrls.filter { it.startsWith("http://") || it.startsWith("https://") }
+        } else {
+            val single = (urlOverride ?: _state.value.otaChain.lastOrNull()?.url ?: _state.value.checkinResult?.primaryUrl ?: _state.value.directOtaUrlInput).trim()
+            if (single.startsWith("http://") || single.startsWith("https://")) listOf(single) else emptyList()
+        }
+        if (urlsToInspect.isEmpty()) {
             _toast.tryEmit("No valid OTA URL to inspect")
             return
         }
         if (_state.value.isInspecting) return
+        val targetUrl = urlsToInspect.last()
 
         _state.update {
             it.copy(
                 isInspecting = true,
                 loadingStageIndex = 0,
-                loadingSubtitle = "Opening HTTP Range connection…",
+                loadingSubtitle = if (urlsToInspect.size > 1) {
+                    "Loading ${urlsToInspect.size}-hop OTA chain manifests…"
+                } else {
+                    "Opening HTTP Range connection…"
+                },
                 loadingProgressFraction = null,
                 inspectError = null,
-                manifestSourceUrl = url,
+                manifestSourceUrl = targetUrl,
+                activeChainUrls = urlsToInspect,
+                activeBuildTitle = buildTitleOverride.ifBlank { it.activeBuildTitle },
                 activeTab = if (openPartitionsTab) AppTab.PARTITIONS else it.activeTab,
             )
         }
 
         scope.launch {
             try {
-                val opened = PayloadExtractor.inspectRemote(
-                    url = url,
-                    onLog = ::addLog,
-                    onLiveStatus = { stage, subtitle, realFrac ->
-                        _state.update {
-                            it.copy(
-                                loadingStageIndex = stage,
-                                loadingSubtitle = subtitle,
-                                loadingProgressFraction = realFrac,
-                            )
-                        }
-                    },
-                )
-                lastOpenedPayload = opened
-                lastOpenedUrl = url
+                val openedList = mutableListOf<PayloadExtractor.OpenedPayload>()
+                for ((i, u) in urlsToInspect.withIndex()) {
+                    val label = if (urlsToInspect.size > 1) {
+                        if (i == 0) "Base FULL" else "Delta hop $i/${urlsToInspect.size - 1}"
+                    } else ""
+                    val opened = PayloadExtractor.inspectRemote(
+                        url = u,
+                        onLog = ::addLog,
+                        onLiveStatus = { stage, subtitle, realFrac ->
+                            _state.update {
+                                it.copy(
+                                    loadingStageIndex = stage,
+                                    loadingSubtitle = if (label.isNotBlank()) "[$label] $subtitle" else subtitle,
+                                    loadingProgressFraction = realFrac,
+                                )
+                            }
+                        },
+                    )
+                    openedList.add(opened)
+                }
 
-                val defaultSelected = opened.manifest.partitions
-                    .filter { it.name in setOf("boot", "init_boot", "vbmeta") && it.extractableStandalone }
+                val latestOpened = openedList.last()
+                lastChainPayloads = openedList
+                lastOpenedPayload = latestOpened
+                lastOpenedUrl = targetUrl
+
+                val allowChain = openedList.size > 1
+                val defaultSelected = latestOpened.manifest.partitions
+                    .filter {
+                        it.name in setOf("boot", "init_boot", "vbmeta") &&
+                            if (allowChain) it.extractableWithOld else it.extractableStandalone
+                    }
                     .map { it.name }
                     .toSet()
 
                 _state.update {
                     it.copy(
                         isInspecting = false,
-                        manifest = opened.manifest,
+                        manifest = latestOpened.manifest,
                         selectedPartitions = defaultSelected,
                         extractedResults = emptyList(),
                     )
                 }
-                _toast.tryEmit("Parsed ${opened.manifest.partitions.size} partitions (${opened.manifest.otaTypeLabel})")
+                val kindMsg = if (allowChain) "CHAIN · ${openedList.size} hops" else latestOpened.manifest.otaTypeLabel
+                _toast.tryEmit("Parsed ${latestOpened.manifest.partitions.size} images ($kindMsg)")
             } catch (e: Exception) {
                 addLog("PAYLOAD", "Inspect error: ${e.message}", isError = true)
                 _state.update {
@@ -792,8 +982,12 @@ class MainController(private val app: Application) {
 
     fun selectRootEssentials() {
         val m = _state.value.manifest ?: return
+        val allowChain = _state.value.activeChainUrls.size > 1
         val essentials = m.partitions
-            .filter { it.name in setOf("boot", "init_boot", "vendor_boot", "vbmeta") && it.extractableStandalone }
+            .filter {
+                it.name in setOf("boot", "init_boot", "vendor_boot", "vbmeta") &&
+                    if (allowChain) it.extractableWithOld else it.extractableStandalone
+            }
             .map { it.name }
             .toSet()
         _state.update { it.copy(selectedPartitions = essentials) }
@@ -816,7 +1010,9 @@ class MainController(private val app: Application) {
 
         cancelExtraction = false
         val profile = stateSnap.activeProfile
-        val buildTag = stateSnap.checkinResult?.updateTitle.orEmpty()
+        val buildTag = stateSnap.activeBuildTitle
+            .ifBlank { stateSnap.otaChain.lastOrNull()?.title.orEmpty() }
+            .ifBlank { stateSnap.checkinResult?.updateTitle.orEmpty() }
             .ifBlank { profile?.product.orEmpty() }
             .ifBlank { "ota" }
         val folder = "${profile?.brand ?: "Transsion"}_${profile?.codeOrDevice() ?: "model"}_$buildTag"
@@ -826,7 +1022,11 @@ class MainController(private val app: Application) {
                 extractProgress = ExtractProgress(
                     active = true,
                     partitionCount = names.size,
-                    statusText = "Preparing HTTP Range extraction…",
+                    statusText = if (stateSnap.activeChainUrls.size > 1) {
+                        "Preparing ${stateSnap.activeChainUrls.size}-hop chained extraction…"
+                    } else {
+                        "Preparing HTTP Range extraction…"
+                    },
                 ),
                 extractedResults = emptyList(),
             )
@@ -836,18 +1036,29 @@ class MainController(private val app: Application) {
             val tempDir = File(app.cacheDir, "ota_extract_tmp")
             val results = mutableListOf<ExtractedPartitionResult>()
             try {
-                val opened = lastOpenedPayload?.takeIf { lastOpenedUrl == stateSnap.manifestSourceUrl }
-                    ?: PayloadExtractor.inspectRemote(stateSnap.manifestSourceUrl, onLog = ::addLog)
-                        .also {
-                            lastOpenedPayload = it
-                            lastOpenedUrl = stateSnap.manifestSourceUrl
-                        }
+                val chainUrls = if (stateSnap.activeChainUrls.isNotEmpty()) {
+                    stateSnap.activeChainUrls
+                } else {
+                    listOf(stateSnap.manifestSourceUrl)
+                }
+                val chainPayloads = if (
+                    lastChainPayloads.size == chainUrls.size &&
+                    lastOpenedUrl == chainUrls.last()
+                ) {
+                    lastChainPayloads
+                } else {
+                    chainUrls.map { u -> PayloadExtractor.inspectRemote(u, onLog = ::addLog) }.also {
+                        lastChainPayloads = it
+                        lastOpenedPayload = it.last()
+                        lastOpenedUrl = chainUrls.last()
+                    }
+                }
 
                 for ((idx, name) in names.withIndex()) {
                     val part = manifest.partitions.firstOrNull { it.name == name } ?: continue
-                    val tempFile = PayloadExtractor.extractPartitionToTemp(
-                        opened = opened,
-                        partition = part,
+                    val tempFile = PayloadExtractor.extractChainedPartitionToTemp(
+                        chainPayloads = chainPayloads,
+                        partitionName = name,
                         tempDir = tempDir,
                         partitionIndex = idx + 1,
                         partitionCount = names.size,

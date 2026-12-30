@@ -25,12 +25,13 @@ import lzma
 import os
 import struct
 import zipfile
-from typing import Dict, List, Optional, Protocol, Sequence
+import zlib
+from typing import Callable, Dict, List, Optional, Protocol, Sequence
 from urllib.parse import urlparse
 
 import requests
 
-from . import proto
+from . import bsdiff, proto
 
 try:
     from compression import zstd as _stdlib_zstd  # Python 3.14+
@@ -56,7 +57,8 @@ OP_NAMES = {
     14: "REPLACE_ZSTD",
 }
 STANDALONE_OPS = {0, 1, 6, 7, 8, 14}
-COPY_WITH_OLD_OPS = STANDALONE_OPS | {4}
+DIFF_OPS = {3, 5, 10}  # BSDIFF, SOURCE_BSDIFF, BROTLI_BSDIFF
+COPY_WITH_OLD_OPS = STANDALONE_OPS | {4} | DIFF_OPS
 
 
 class RangeReader(Protocol):
@@ -222,6 +224,76 @@ def _find_zip_entry_offset(reader: RangeReader, target_name: str = "payload.bin"
         return data_offset, uncomp_size
 
     raise FileNotFoundError(f"'{target_name}' not found inside OTA ZIP archive")
+
+
+def read_zip_metadata(source: str, timeout: int = 30, session: Optional[requests.Session] = None) -> Dict[str, str]:
+    """Read META-INF/com/android/metadata from a local or remote OTA ZIP via HTTP Range."""
+    parsed = urlparse(source)
+    if parsed.scheme in ("http", "https"):
+        reader: RangeReader = HttpRangeReader(source, timeout=timeout, session=session)
+    else:
+        reader = LocalFileReader(source)
+    try:
+        tail_len = min(reader.total_size, 65536 + 22)
+        tail = reader.read_at(reader.total_size - tail_len, tail_len)
+        eocd_rel = tail.rfind(b"PK\x05\x06")
+        if eocd_rel < 0 or eocd_rel + 22 > len(tail):
+            return {}
+        _, _, _, _, total_entries, cd_size, cd_offset, _ = struct.unpack_from("<IHHHHIIH", tail, eocd_rel)
+        if cd_offset == 0xFFFFFFFF or cd_size == 0xFFFFFFFF or total_entries == 0xFFFF:
+            loc_rel = eocd_rel - 20
+            if loc_rel < 0 or tail[loc_rel : loc_rel + 4] != b"PK\x06\x07":
+                return {}
+            _, _, z64_off, _ = struct.unpack_from("<IIQI", tail, loc_rel)
+            z64 = reader.read_at(z64_off, 56)
+            total_entries = struct.unpack_from("<Q", z64, 32)[0]
+            cd_size = struct.unpack_from("<Q", z64, 40)[0]
+            cd_offset = struct.unpack_from("<Q", z64, 48)[0]
+        cd = reader.read_at(cd_offset, cd_size)
+        pos = 0
+        target = "META-INF/com/android/metadata"
+        for _ in range(total_entries):
+            if pos + 46 > len(cd) or cd[pos : pos + 4] != b"PK\x01\x02":
+                break
+            comp_method, _, _, _, comp_size, uncomp_size, fn_len, ex_len, cm_len, _, _, _, loc_off = (
+                struct.unpack_from("<HHHIIIHHHHHII", cd, pos + 10)
+            )
+            name = cd[pos + 46 : pos + 46 + fn_len].decode("utf-8", errors="replace")
+            extra = cd[pos + 46 + fn_len : pos + 46 + fn_len + ex_len]
+            pos += 46 + fn_len + ex_len + cm_len
+            if name != target:
+                continue
+            if uncomp_size == 0xFFFFFFFF or comp_size == 0xFFFFFFFF or loc_off == 0xFFFFFFFF:
+                ep = 0
+                while ep + 4 <= len(extra):
+                    tag, sz = struct.unpack_from("<HH", extra, ep)
+                    chunk = extra[ep + 4 : ep + 4 + sz]
+                    ep += 4 + sz
+                    if tag == 0x0001:
+                        cp = 0
+                        if uncomp_size == 0xFFFFFFFF:
+                            uncomp_size = struct.unpack_from("<Q", chunk, cp)[0]; cp += 8
+                        if comp_size == 0xFFFFFFFF:
+                            comp_size = struct.unpack_from("<Q", chunk, cp)[0]; cp += 8
+                        if loc_off == 0xFFFFFFFF:
+                            loc_off = struct.unpack_from("<Q", chunk, cp)[0]; cp += 8
+                        break
+            lfh = reader.read_at(loc_off, 30)
+            lfn, lex = struct.unpack_from("<HH", lfh, 26)
+            data = reader.read_at(loc_off + 30 + lfn + lex, comp_size)
+            if comp_method == zipfile.ZIP_DEFLATED:
+                data = zlib.decompress(data, -15)
+            elif comp_method != zipfile.ZIP_STORED:
+                raise ValueError(f"Unsupported compression {comp_method} for {target}")
+            kv: Dict[str, str] = {}
+            for line in data.decode("utf-8", errors="replace").splitlines():
+                if "=" in line:
+                    k, v = line.split("=", 1)
+                    kv[k.strip()] = v.strip()
+            return kv
+        return {}
+    finally:
+        reader.close()
 
 
 def open_payload_reader(source: str, timeout: int = 60) -> tuple[RangeReader, str]:
@@ -447,14 +519,27 @@ def _file_sha256(path: str) -> str:
     return h.hexdigest()
 
 
+def _read_src_extents(old_fh, extents: Sequence[Extent], block_size: int) -> bytes:
+    buf = bytearray()
+    for ext in extents:
+        old_fh.seek(ext.start_block * block_size)
+        buf.extend(old_fh.read(ext.num_blocks * block_size))
+    return bytes(buf)
+
+
 def extract_partitions(
     source: str,
     out_dir: str,
     partition_names: Sequence[str],
     old_dir: Optional[str] = None,
     timeout: int = 60,
+    on_status: Optional[Callable[[str], None]] = None,
 ) -> Dict[str, Dict[str, object]]:
-    """Extract & strictly SHA-256 verify selected partitions from a payload/zip/URL."""
+    """Extract & strictly SHA-256 verify selected partitions from a payload/zip/URL.
+
+    Supports standalone ops AND incremental SOURCE_COPY / BSDIFF / SOURCE_BSDIFF /
+    BROTLI_BSDIFF when `old_dir` holds the verified base `<partition>.img`.
+    """
     os.makedirs(out_dir, exist_ok=True)
     reader, src_kind = open_payload_reader(source, timeout=timeout)
     try:
@@ -472,20 +557,19 @@ def extract_partitions(
                 if not old_dir:
                     raise RuntimeError(
                         f"Partition '{name}' uses incremental operations {part.op_counts}. "
-                        f"Provide matching base image via --old (or use payload-dumper-go --old / "
-                        f"the GitHub Actions workflow for *DIFF ops)."
+                        f"Provide matching base image via --old or use extract_partition_chain()."
                     )
                 if not part.extractable_with_old:
                     raise RuntimeError(
-                        f"Partition '{name}' contains binary diff ops {part.op_counts}. "
-                        f"Use `payload-dumper-go --old {old_dir} -p {name}` or the included GitHub Actions workflow."
+                        f"Partition '{name}' contains unsupported binary diff ops {part.op_counts}."
                     )
 
             old_path = os.path.join(old_dir, f"{name}.img") if old_dir else ""
             old_fh = None
-            if any(op.op_type == 4 for op in part.operations):
+            needs_old = any(op.op_type in ({4} | DIFF_OPS) for op in part.operations)
+            if needs_old:
                 if not old_path or not os.path.isfile(old_path):
-                    raise FileNotFoundError(f"Base image missing for SOURCE_COPY: {old_path}")
+                    raise FileNotFoundError(f"Base image missing for incremental op: {old_path}")
                 if part.old_sha256:
                     actual_old = _file_sha256(old_path)
                     if actual_old != part.old_sha256:
@@ -499,26 +583,44 @@ def extract_partitions(
             final_path = os.path.join(out_dir, f"{name}.img")
             try:
                 with open(tmp_path, "wb") as out_fh:
-                    for op in part.operations:
+                    for idx, op in enumerate(part.operations):
+                        if on_status:
+                            on_status(f"{name}.img ({idx + 1}/{len(part.operations)}) {OP_NAMES.get(op.op_type, op.op_type)}")
                         if op.op_type in (6, 7):  # ZERO / DISCARD
                             for ext in op.dst_extents:
                                 out_fh.seek(ext.start_block * manifest.block_size)
                                 out_fh.write(b"\x00" * (ext.num_blocks * manifest.block_size))
                         elif op.op_type == 4:  # SOURCE_COPY
                             assert old_fh is not None
-                            buf = bytearray()
-                            for ext in op.src_extents:
-                                old_fh.seek(ext.start_block * manifest.block_size)
-                                chunk = old_fh.read(ext.num_blocks * manifest.block_size)
-                                buf.extend(chunk)
+                            src_bytes = _read_src_extents(old_fh, op.src_extents, manifest.block_size)
                             if op.src_sha256:
-                                got_src = hashlib.sha256(buf).digest()
+                                got_src = hashlib.sha256(src_bytes).digest()
                                 if got_src != op.src_sha256:
                                     raise ValueError(
                                         f"SOURCE_COPY src_sha256 mismatch in {name}: "
                                         f"expected {op.src_sha256.hex()}, got {got_src.hex()}"
                                     )
-                            _write_extents(out_fh, bytes(buf), op.dst_extents, manifest.block_size)
+                            _write_extents(out_fh, src_bytes, op.dst_extents, manifest.block_size)
+                        elif op.op_type in DIFF_OPS:  # BSDIFF / SOURCE_BSDIFF / BROTLI_BSDIFF
+                            assert old_fh is not None
+                            src_bytes = _read_src_extents(old_fh, op.src_extents, manifest.block_size)
+                            if op.src_sha256:
+                                got_src = hashlib.sha256(src_bytes).digest()
+                                if got_src != op.src_sha256:
+                                    raise ValueError(
+                                        f"{OP_NAMES.get(op.op_type)} src_sha256 mismatch in {name}: "
+                                        f"expected {op.src_sha256.hex()}, got {got_src.hex()}"
+                                    )
+                            blob = reader.read_at(manifest.data_offset + op.data_offset, op.data_length)
+                            if op.data_sha256:
+                                got_blob = hashlib.sha256(blob).digest()
+                                if got_blob != op.data_sha256:
+                                    raise ValueError(
+                                        f"Corrupt blob in {name} (op {OP_NAMES.get(op.op_type)}): "
+                                        f"expected {op.data_sha256.hex()}, got {got_blob.hex()}"
+                                    )
+                            patched = bsdiff.apply_bsdiff(src_bytes, blob)
+                            _write_extents(out_fh, patched, op.dst_extents, manifest.block_size)
                         else:
                             blob = reader.read_at(manifest.data_offset + op.data_offset, op.data_length)
                             if op.data_sha256:
@@ -581,3 +683,48 @@ def extract_partitions(
         return results
     finally:
         reader.close()
+
+
+def extract_partition_chain(
+    sources: Sequence[str],
+    out_dir: str,
+    partition_names: Sequence[str],
+    timeout: int = 60,
+    on_status: Optional[Callable[[str], None]] = None,
+) -> Dict[str, Dict[str, object]]:
+    """Extract latest verified images by chaining [Base FULL, Delta 1, Delta 2, ...]."""
+    import shutil
+    import tempfile
+
+    if not sources:
+        raise ValueError("sources must contain at least one OTA URL or path")
+    if len(sources) == 1:
+        return extract_partitions(sources[0], out_dir, partition_names, timeout=timeout, on_status=on_status)
+
+    os.makedirs(out_dir, exist_ok=True)
+    stage_dirs: List[str] = []
+    try:
+        prev_dir: Optional[str] = None
+        last_results: Dict[str, Dict[str, object]] = {}
+        for idx, src in enumerate(sources):
+            is_last = idx == len(sources) - 1
+            stage_out = out_dir if is_last else tempfile.mkdtemp(prefix=f"ota_hop{idx}_")
+            if not is_last:
+                stage_dirs.append(stage_out)
+            if on_status:
+                on_status(f"Hop {idx}/{len(sources) - 1}: {'Base FULL' if idx == 0 else f'Delta {idx}'}")
+            last_results = extract_partitions(
+                src,
+                stage_out,
+                partition_names,
+                old_dir=prev_dir,
+                timeout=timeout,
+                on_status=on_status,
+            )
+            if prev_dir and prev_dir in stage_dirs:
+                shutil.rmtree(prev_dir, ignore_errors=True)
+            prev_dir = stage_out
+        return last_results
+    finally:
+        for d in stage_dirs:
+            shutil.rmtree(d, ignore_errors=True)

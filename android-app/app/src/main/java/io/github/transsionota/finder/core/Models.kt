@@ -58,6 +58,20 @@ data class OtaCandidate(
     val url: String,
 )
 
+data class OtaChainHop(
+    val hop: Int,
+    val isIncremental: Boolean,
+    val title: String,
+    val size: String,
+    val url: String,
+    val postBuild: String = "",
+    val postTimestamp: Long = 0L,
+    val postSdkLevel: Int = 0,
+    val postOsVersion: String = "",
+    val securityPatch: String = "",
+    val preBuild: String = "",
+)
+
 data class CheckinResult(
     val httpStatus: Int,
     val statsOk: Boolean,
@@ -117,6 +131,9 @@ data class PartitionManifest(
 
     val extractableStandalone: Boolean
         get() = operations.all { it.opType in PayloadExtractor.STANDALONE_OPS }
+
+    val extractableWithOld: Boolean
+        get() = operations.all { it.opType in PayloadExtractor.CHAIN_OPS }
 
     val totalDownloadBytes: Long
         get() = operations.filter { it.opType !in setOf(6, 7) }.sumOf { it.dataLength }

@@ -286,6 +286,88 @@ def read_device_profile_from_adb(serial: Optional[str] = None) -> DeviceProfile:
     )
 
 
+def resolve_ota_chain(
+    base_profile: DeviceProfile,
+    max_hops: int = 6,
+    probes_per_hop: int = 24,
+    workers: int = 6,
+    timeout: int = 20,
+    on_status=None,
+) -> List[Dict[str, Any]]:
+    """Follow Full T-Card -> Incremental hop 1 -> hop 2 -> ... with staged-rollout probing."""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    from .payload import read_zip_metadata
+
+    chain: List[Dict[str, Any]] = []
+    seen_urls = set()
+
+    cur_profile = base_profile
+    for hop in range(max_hops + 1):
+        if on_status:
+            on_status(f"Hop {hop}: probing {cur_profile.product} ({cur_profile.fingerprint[:38]}...)")
+
+        hit: Optional[CheckinResult] = None
+        if hop == 0:
+            _, res = send_checkin(cur_profile, timeout=timeout)
+            if res.ota_candidates:
+                hit = res
+        else:
+            # Parallel fresh android_id=0 probes to catch staged percentage rollouts
+            with ThreadPoolExecutor(max_workers=workers) as ex:
+                remaining = probes_per_hop
+                while remaining > 0 and hit is None:
+                    batch = min(workers, remaining)
+                    futs = [ex.submit(send_checkin, cur_profile, CHECKIN_URL, timeout) for _ in range(batch)]
+                    remaining -= batch
+                    for fut in as_completed(futs):
+                        try:
+                            _, r = fut.result()
+                            if r.ota_candidates and hit is None:
+                                hit = r
+                        except Exception:
+                            pass
+
+        if hit is None:
+            break
+        url = hit.settings.get("update_url") or hit.ota_candidates[0]["url"]
+        if url in seen_urls:
+            break
+        seen_urls.add(url)
+
+        title = hit.settings.get("update_title", "")
+        size = hit.settings.get("update_size", "")
+        meta = read_zip_metadata(url, timeout=timeout)
+        post_build = meta.get("post-build", "")
+        post_ts = int(meta.get("post-timestamp", "0") or "0")
+        post_sdk = int(meta.get("post-sdk-level", str(cur_profile.sdk_version)) or str(cur_profile.sdk_version))
+        is_delta = bool(meta.get("pre-build")) or (hop > 0 and "tcard" not in title.lower())
+
+        chain.append({
+            "hop": hop,
+            "is_incremental": is_delta,
+            "title": title,
+            "size": size,
+            "url": url,
+            "post_build": post_build,
+            "post_timestamp": post_ts,
+            "post_sdk_level": post_sdk,
+            "post_osversion": meta.get("post-osversion", ""),
+            "security_patch": meta.get("post-security-patch-level", ""),
+            "pre_build": meta.get("pre-build", ""),
+        })
+
+        if not post_build or not post_ts:
+            break
+        cur_profile = dataclasses.replace(
+            base_profile,
+            fingerprint=post_build,
+            timestamp=post_ts,
+            sdk_version=post_sdk,
+        )
+
+    return chain
+
+
 def save_json(path: str, data: Dict[str, Any]) -> None:
     with open(path, "w", encoding="utf-8") as fh:
         json.dump(data, fh, indent=2, ensure_ascii=False)

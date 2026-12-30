@@ -88,12 +88,21 @@ def _build_synthetic_crau(partitions_spec, minor_version: int = 0) -> bytes:
                 ])
             )
         elif ops_kind == "SOURCE_BSDIFF":
+            # Build a real BSDF2 (uncompressed streams) patch turning old_bytes -> img_bytes
+            diff_bytes = bytes((n - o) & 0xFF for n, o in zip(img_bytes, old_bytes))
+            ctrl_bytes = struct.pack("<QQQ", len(diff_bytes), 0, 0)
+            patch = b"BSDF2\x00\x00\x00" + struct.pack("<QQQ", len(ctrl_bytes), len(diff_bytes), len(img_bytes)) + ctrl_bytes + diff_bytes
+            data_off = len(blobs)
+            blobs.extend(patch)
             op_msgs.append(
                 b"".join([
                     proto.encode_varint_field(1, 5),  # SOURCE_BSDIFF
-                    proto.encode_varint_field(2, 0, omit_zero=False),
-                    proto.encode_varint_field(3, 0),
+                    proto.encode_varint_field(2, data_off, omit_zero=False),
+                    proto.encode_varint_field(3, len(patch)),
+                    proto.encode_message_field(4, proto.encode_varint_field(1, 0, omit_zero=False) + proto.encode_varint_field(2, len(old_bytes) // block_size)),
                     proto.encode_message_field(6, proto.encode_varint_field(1, 0, omit_zero=False) + proto.encode_varint_field(2, len(img_bytes) // block_size)),
+                    proto.encode_bytes_field(8, hashlib.sha256(patch).digest()),
+                    proto.encode_bytes_field(9, hashlib.sha256(old_bytes).digest()),
                 ])
             )
 
@@ -245,28 +254,33 @@ class OtaFinderTests(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
 
-    def test_incremental_source_copy_and_diff_guard(self):
+    def test_incremental_source_copy_and_bsdiff_chain(self):
         old_boot = b"OLD1" * 1024
-        # SOURCE_COPY succeeds with matching old image
+        new_boot = b"NEW2" * 1024
+        base_full = _build_synthetic_crau([("boot", old_boot, "REPLACE", None)], minor_version=0)
         inc_copy = _build_synthetic_crau([("boot", old_boot, "SOURCE_COPY", old_boot)], minor_version=8)
-        inc_diff = _build_synthetic_crau([("boot", old_boot, "SOURCE_BSDIFF", old_boot)], minor_version=8)
+        inc_diff = _build_synthetic_crau([("boot", new_boot, "SOURCE_BSDIFF", old_boot)], minor_version=8)
         with tempfile.TemporaryDirectory() as tmp:
+            full_bin = os.path.join(tmp, "full.bin")
             copy_bin = os.path.join(tmp, "copy.bin")
             diff_bin = os.path.join(tmp, "diff.bin")
             base_dir = os.path.join(tmp, "base")
             os.makedirs(base_dir)
-            with open(copy_bin, "wb") as f:
-                f.write(inc_copy)
-            with open(diff_bin, "wb") as f:
-                f.write(inc_diff)
+            for pth, data in ((full_bin, base_full), (copy_bin, inc_copy), (diff_bin, inc_diff)):
+                with open(pth, "wb") as f:
+                    f.write(data)
             with open(os.path.join(base_dir, "boot.img"), "wb") as f:
                 f.write(old_boot)
 
             res = payload.extract_partitions(copy_bin, os.path.join(tmp, "out1"), ["boot"], old_dir=base_dir)
             self.assertEqual(res["boot"]["sha256"], hashlib.sha256(old_boot).hexdigest())
 
+            # Chained FULL -> COPY -> BSDF2 produces verified new_boot
+            res2 = payload.extract_partition_chain([full_bin, copy_bin, diff_bin], os.path.join(tmp, "out2"), ["boot"])
+            self.assertEqual(res2["boot"]["sha256"], hashlib.sha256(new_boot).hexdigest())
+            # Without --old, incremental op fails clearly
             with self.assertRaises(RuntimeError):
-                payload.extract_partitions(diff_bin, os.path.join(tmp, "out2"), ["boot"], old_dir=base_dir)
+                payload.extract_partitions(diff_bin, os.path.join(tmp, "out3"), ["boot"])
 
     def test_corrupt_blob_rejected_no_partial_file(self):
         boot_img = b"GOOD" * 1024
