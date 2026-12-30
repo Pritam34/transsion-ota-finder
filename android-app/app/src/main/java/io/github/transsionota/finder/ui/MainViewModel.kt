@@ -6,8 +6,11 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Environment
+import io.github.transsionota.finder.core.AppDownloadState
+import io.github.transsionota.finder.core.AppUpdateState
 import io.github.transsionota.finder.core.CatalogClient
 import io.github.transsionota.finder.core.CatalogMatch
+import io.github.transsionota.finder.core.UpdateChecker
 import io.github.transsionota.finder.core.CheckinClient
 import io.github.transsionota.finder.core.CheckinResult
 import io.github.transsionota.finder.core.DebugLogEntry
@@ -96,6 +99,8 @@ data class AppUiState(
     val debugLogs: List<DebugLogEntry> = emptyList(),
     val submissionJson: String? = null,
     val pastedLogcatText: String = "",
+    val appUpdateState: AppUpdateState = AppUpdateState.Idle,
+    val appDownloadState: AppDownloadState = AppDownloadState.Idle,
 ) {
     val bearMood: BearMood
         get() = when {
@@ -124,6 +129,9 @@ class MainController(private val app: Application) {
 
     @Volatile
     private var cancelExtraction = false
+
+    @Volatile
+    private var cancelAppUpdate = false
 
     @Volatile
     private var lastOpenedPayload: PayloadExtractor.OpenedPayload? = null
@@ -198,6 +206,69 @@ class MainController(private val app: Application) {
             "Loaded ${presets.size} verified Transsion models " +
                 "(${presets.sumOf { it.regions.size }} regions). Host=$hostSummary transsion=$isTranssion",
         )
+        // Quietly check GitHub Releases once on startup for newer versions
+        checkAppUpdate(silentIfUpToDate = true)
+    }
+
+    fun checkAppUpdate(silentIfUpToDate: Boolean = false) {
+        if (_state.value.appUpdateState is AppUpdateState.Checking) return
+        _state.update { it.copy(appUpdateState = AppUpdateState.Checking) }
+        scope.launch {
+            val res = UpdateChecker.checkLatest(app)
+            _state.update { it.copy(appUpdateState = res) }
+            if (!silentIfUpToDate) {
+                when (res) {
+                    is AppUpdateState.UpToDate -> _toast.tryEmit("You're on the latest version (v${res.current})")
+                    is AppUpdateState.Available -> _toast.tryEmit("Update ${res.tag} available!")
+                    is AppUpdateState.Error -> _toast.tryEmit("Update check failed: ${res.message}")
+                    else -> Unit
+                }
+            }
+        }
+    }
+
+    fun downloadAppUpdate(avail: AppUpdateState.Available) {
+        val url = avail.apkUrl ?: run {
+            _toast.tryEmit("No APK asset attached to ${avail.tag}")
+            return
+        }
+        cancelAppUpdate = false
+        _state.update { it.copy(appDownloadState = AppDownloadState.Downloading(0L, avail.apkSizeBytes)) }
+        scope.launch {
+            val res = UpdateChecker.downloadApk(
+                context = app,
+                apkUrl = url,
+                expectedBytes = avail.apkSizeBytes,
+                isCancelled = { cancelAppUpdate },
+                onProgress = { read, total ->
+                    _state.update { it.copy(appDownloadState = AppDownloadState.Downloading(read, total)) }
+                },
+            )
+            res.onSuccess { file ->
+                _state.update { it.copy(appDownloadState = AppDownloadState.Ready(file)) }
+                if (UpdateChecker.canInstallPackages(app)) {
+                    UpdateChecker.installApk(app, file)
+                } else {
+                    _toast.tryEmit("Allow 'Install unknown apps' to install ${avail.tag}")
+                }
+            }.onFailure { err ->
+                _state.update { it.copy(appDownloadState = AppDownloadState.Error(err.message ?: "Download failed")) }
+                _toast.tryEmit(err.message ?: "Download failed")
+            }
+        }
+    }
+
+    fun cancelAppUpdateDownload() {
+        cancelAppUpdate = true
+    }
+
+    fun installDownloadedUpdate() {
+        val ready = _state.value.appDownloadState as? AppDownloadState.Ready ?: return
+        if (!UpdateChecker.canInstallPackages(app)) {
+            UpdateChecker.openInstallPermissionSettings(app)
+            return
+        }
+        UpdateChecker.installApk(app, ready.apkFile)
     }
 
     fun destroy() {

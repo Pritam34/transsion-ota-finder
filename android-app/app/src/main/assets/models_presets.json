@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
-  "generated_at": "2026-12-30",
-  "verified_model_count": 43,
-  "verified_region_count": 75,
+  "generated_at": "2026-12-31",
+  "verified_model_count": 49,
+  "verified_region_count": 87,
   "models": [
     {
       "brand": "Infinix",
@@ -58,6 +58,35 @@
     },
     {
       "brand": "Infinix",
+      "market_name": "Infinix GT 30 5G",
+      "device": "Infinix-X6876",
+      "model": "Infinix X6876",
+      "code": "X6876",
+      "sdk_default": 35,
+      "timestamp_default": 1672531200,
+      "regions": [
+        {
+          "region": "OP",
+          "product": "X6876-OP",
+          "last_known_title": "Tcard_X6876-16.2.0.135SP13-OP007PF001AZ_a15",
+          "last_known_size": "9221.2 MB"
+        },
+        {
+          "region": "IN",
+          "product": "X6876-IN",
+          "last_known_title": "Tcard_X6876-16.2.0.135SP13-IN007PF001AZ_a15",
+          "last_known_size": "8109.6 MB"
+        },
+        {
+          "region": "RU",
+          "product": "X6876-RU",
+          "last_known_title": "Tcard_X6876-16.2.0.135SP19-RU008PF001AZ_a15",
+          "last_known_size": "8511.1 MB"
+        }
+      ]
+    },
+    {
+      "brand": "Infinix",
       "market_name": "Infinix GT 30 Pro",
       "device": "Infinix-X6873",
       "model": "Infinix X6873",
@@ -99,6 +128,29 @@
           "product": "X6880-RU",
           "last_known_title": "Tcard_X6880-15.1.1.108-RU001PF001AZ",
           "last_known_size": "6463.7 MB"
+        }
+      ]
+    },
+    {
+      "brand": "Infinix",
+      "market_name": "Infinix Hot 60 Pro+",
+      "device": "Infinix-X6886",
+      "model": "Infinix X6886",
+      "code": "X6886",
+      "sdk_default": 35,
+      "timestamp_default": 1672531200,
+      "regions": [
+        {
+          "region": "OP",
+          "product": "X6886-OP",
+          "last_known_title": "Tcard_X6886-16.3.0.145SP08-OP004PF001AZ_a15",
+          "last_known_size": "8248.9 MB"
+        },
+        {
+          "region": "RU",
+          "product": "X6886-RU",
+          "last_known_title": "Tcard_X6886-16.3.0.145SP08-RU004PF001AZ_a15",
+          "last_known_size": "7760.3 MB"
         }
       ]
     },
@@ -271,6 +323,12 @@
           "product": "X6858-OP",
           "last_known_title": "Tcard_X6858-16.2.0.150SP06-OP002PF001AZ_a15",
           "last_known_size": "8756.7 MB"
+        },
+        {
+          "region": "RU",
+          "product": "X6858-RU",
+          "last_known_title": "Tcard_X6858-16.2.0.150SP08-RU003PF001AZ_a15",
+          "last_known_size": "8101.9 MB"
         }
       ]
     },
@@ -288,6 +346,86 @@
           "product": "X6855-OP",
           "last_known_title": "Tcard_X6855-16.2.0.150SP06-OP002PF001AZ_a15",
           "last_known_size": "8972.1 MB"
+        }
+      ]
+    },
+    {
+      "brand": "Infinix",
+      "market_name": "Infinix Note 50 Pro+ 5G",
+      "device": "Infinix-X6856",
+      "model": "Infinix X6856",
+      "code": "X6856",
+      "sdk_default": 35,
+      "timestamp_default": 1672531200,
+      "regions": [
+        {
+          "region": "OP",
+          "product": "X6856-OP",
+          "last_known_title": "Tcard_X6856-16.2.0.150SP08-OP002PF001AZ_a15",
+          "last_known_size": "9199.7 MB"
+        },
+        {
+          "region": "RU",
+          "product": "X6856-RU",
+          "last_known_title": "Tcard_X6856-16.2.0.135SP19-RU005PF001AZ_a15",
+          "last_known_size": "8349.1 MB"
+        }
+      ]
+    },
+    {
+      "brand": "Infinix",
+      "market_name": "Infinix Note 50S 5G+",
+      "device": "Infinix-X6870",
+      "model": "Infinix X6870",
+      "code": "X6870",
+      "sdk_default": 35,
+      "timestamp_default": 1672531200,
+      "regions": [
+        {
+          "region": "OP",
+          "product": "X6870-OP",
+          "last_known_title": "Tcard_X6870-16.2.0.150SP06-OP004PF001AZ_a15",
+          "last_known_size": "9026.3 MB"
+        },
+        {
+          "region": "IN",
+          "product": "X6870-IN",
+          "last_known_title": "Tcard_X6870-16.2.0.135SP22-IN007PF001H2_a15",
+          "last_known_size": "8230.5 MB"
+        }
+      ]
+    },
+    {
+      "brand": "Infinix",
+      "market_name": "Infinix Note 50X 5G+ (Global)",
+      "device": "Infinix-X6857",
+      "model": "Infinix X6857",
+      "code": "X6857",
+      "sdk_default": 35,
+      "timestamp_default": 1672531200,
+      "regions": [
+        {
+          "region": "OP",
+          "product": "X6857-OP",
+          "last_known_title": "Tcard_X6857-16.2.0.140SP10-OP010PF001AZ_a15",
+          "last_known_size": "9106.5 MB"
+        }
+      ]
+    },
+    {
+      "brand": "Infinix",
+      "market_name": "Infinix Note 50X 5G+ (India)",
+      "device": "Infinix-X6857B",
+      "model": "Infinix X6857B",
+      "code": "X6857B",
+      "sdk_default": 35,
+      "timestamp_default": 1672531200,
+      "regions": [
+        {
+          "region": "IN",
+          "product": "X6857B-IN",
+          "last_known_title": "Tcard_X6857B-16.2.0.140SP10-IN009PF001AZ_a15",
+          "last_known_size": "8097.4 MB"
         }
       ]
     },

@@ -1074,12 +1074,42 @@ fun PartitionsScreen(
 // =========================================================================
 
 @Composable
+private fun AboutLinkRow(
+    label: String,
+    value: String,
+    colors: GlassColors,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 4.dp, vertical = 10.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(label, style = MaterialTheme.typography.bodyMedium, color = colors.text)
+        Text(value, style = MaterialTheme.typography.labelMedium, color = colors.seed)
+    }
+}
+
+@Composable
 fun SettingsSheetContent(
     state: AppUiState,
     colors: GlassColors,
+    appVersion: String,
     onSetThemeMode: (String) -> Unit,
     onSaveCatalogUrl: (String) -> Unit,
     onReplayIntro: () -> Unit,
+    onCheckAppUpdate: () -> Unit,
+    onDownloadAppUpdate: (io.github.transsionota.finder.core.AppUpdateState.Available) -> Unit,
+    onCancelAppUpdate: () -> Unit,
+    onInstallAppUpdate: () -> Unit,
+    onOpenUrl: (String) -> Unit,
+    onDonateUpi: () -> Unit,
+    onCopyUpi: () -> Unit,
+    onSubmitDevice: () -> Unit,
     onCopyAdbCommand: () -> Unit,
     onPastedLogcatChange: (String) -> Unit,
     onParseLogcat: () -> Unit,
@@ -1095,7 +1125,94 @@ fun SettingsSheetContent(
             .padding(horizontal = 20.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        Text("Settings", style = MaterialTheme.typography.headlineSmall, color = colors.text)
+        Text("Settings & About", style = MaterialTheme.typography.headlineSmall, color = colors.text)
+
+        // Built-in GitHub Release App Updater
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(18.dp))
+                .background(colors.surfaceSoft)
+                .border(1.dp, colors.border.copy(alpha = 0.55f), RoundedCornerShape(18.dp))
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("App Updates", style = MaterialTheme.typography.titleMedium, color = colors.text)
+                    Text("Installed: v$appVersion", style = MaterialTheme.typography.bodySmall, color = colors.muted)
+                }
+                when (val upd = state.appUpdateState) {
+                    is io.github.transsionota.finder.core.AppUpdateState.Checking ->
+                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = colors.seed)
+                    is io.github.transsionota.finder.core.AppUpdateState.UpToDate ->
+                        StatusPill("Up to date", colors.pass.copy(alpha = 0.18f), colors.pass)
+                    is io.github.transsionota.finder.core.AppUpdateState.Available ->
+                        StatusPill(upd.tag, colors.seed.copy(alpha = 0.22f), colors.seed)
+                    else -> Unit
+                }
+            }
+
+            when (val upd = state.appUpdateState) {
+                is io.github.transsionota.finder.core.AppUpdateState.Available -> {
+                    Text(
+                        text = "${upd.title} · ${formatBytes(upd.apkSizeBytes)}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colors.text,
+                    )
+                    when (val dl = state.appDownloadState) {
+                        is io.github.transsionota.finder.core.AppDownloadState.Downloading -> {
+                            val frac = if (dl.totalBytes > 0L) (dl.bytesRead.toFloat() / dl.totalBytes.toFloat()).coerceIn(0f, 1f) else 0f
+                            LinearProgressIndicator(
+                                progress = { frac },
+                                color = colors.seed,
+                                trackColor = colors.surfaceSolid,
+                                modifier = Modifier.fillMaxWidth().height(6.dp).clip(CircleShape),
+                            )
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                Text("${formatBytes(dl.bytesRead)} / ${formatBytes(dl.totalBytes)}", style = MaterialTheme.typography.bodySmall, color = colors.muted)
+                                TextButton(onClick = onCancelAppUpdate) { Text("Cancel", color = colors.err) }
+                            }
+                        }
+                        is io.github.transsionota.finder.core.AppDownloadState.Ready -> {
+                            Button(onClick = onInstallAppUpdate, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp)) {
+                                Text("Install ${upd.tag} Now")
+                            }
+                        }
+                        else -> {
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                if (upd.apkUrl != null) {
+                                    Button(onClick = { onDownloadAppUpdate(upd) }, shape = RoundedCornerShape(12.dp)) {
+                                        Text("Download & Install")
+                                    }
+                                }
+                                OutlinedButton(onClick = { onOpenUrl(upd.htmlUrl) }, shape = RoundedCornerShape(12.dp)) {
+                                    Text("Release Notes")
+                                }
+                            }
+                            if (dl is io.github.transsionota.finder.core.AppDownloadState.Error) {
+                                Text(dl.message, style = MaterialTheme.typography.bodySmall, color = colors.err)
+                            }
+                        }
+                    }
+                }
+                is io.github.transsionota.finder.core.AppUpdateState.Error -> {
+                    Text(upd.message, style = MaterialTheme.typography.bodySmall, color = colors.err)
+                    OutlinedButton(onClick = onCheckAppUpdate, shape = RoundedCornerShape(12.dp)) { Text("Retry Check") }
+                }
+                else -> {
+                    OutlinedButton(
+                        onClick = onCheckAppUpdate,
+                        enabled = state.appUpdateState !is io.github.transsionota.finder.core.AppUpdateState.Checking,
+                        shape = RoundedCornerShape(12.dp),
+                    ) { Text("Check for App Update") }
+                }
+            }
+        }
 
         // Theme Mode
         Column(modifier = Modifier.fillMaxWidth()) {
@@ -1136,6 +1253,38 @@ fun SettingsSheetContent(
                 Button(onClick = { onSaveCatalogUrl(catInput) }, shape = RoundedCornerShape(10.dp)) { Text("Save") }
                 TextButton(onClick = onReplayIntro) { Text("Replay Intro", color = colors.seed) }
             }
+        }
+
+        // About Section (matching Arundhara Mods Root Detector!)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(18.dp))
+                .background(colors.surfaceSoft)
+                .border(1.dp, colors.border.copy(alpha = 0.55f), RoundedCornerShape(18.dp))
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Transsion OTA Finder", style = MaterialTheme.typography.titleMedium, color = colors.text)
+                    Text("By ArundharaMods (@Pritam34)", style = MaterialTheme.typography.bodySmall, color = colors.muted)
+                }
+                StatusPill("v$appVersion", colors.surfaceSolid, colors.muted)
+            }
+            Spacer(Modifier.height(6.dp))
+            AboutLinkRow("GitHub", "github.com/Pritam34/transsion-ota-finder →", colors) {
+                onOpenUrl(io.github.transsionota.finder.core.UpdateChecker.repoWebUrl())
+            }
+            AboutLinkRow("Telegram · @arundhara", "t.me/arundhara →", colors) {
+                onOpenUrl(io.github.transsionota.finder.core.UpdateChecker.TELEGRAM_URL)
+            }
+            AboutLinkRow("Donate · UPI", "${io.github.transsionota.finder.core.UpdateChecker.UPI_ID} →", colors, onDonateUpi)
+            AboutLinkRow("Copy UPI ID", "Copy", colors, onCopyUpi)
+            AboutLinkRow("Submit This Device", "GitHub Issue →", colors, onSubmitDevice)
         }
 
         // Collapsed Advanced (Logcat OTA grabber only when explicitly opened!)

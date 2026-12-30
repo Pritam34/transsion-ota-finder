@@ -3,6 +3,9 @@ package io.github.transsionota.finder
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -60,6 +63,8 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import io.github.transsionota.finder.core.AppUpdateState
+import io.github.transsionota.finder.core.UpdateChecker
 import io.github.transsionota.finder.ui.AppIcons
 import io.github.transsionota.finder.ui.AppTab
 import io.github.transsionota.finder.ui.CustomProfileDialog
@@ -234,14 +239,18 @@ private fun TranssionOtaApp(controller: MainController) {
                                 .size(40.dp)
                                 .clip(CircleShape)
                                 .background(colors.surfaceSoft)
-                                .border(1.dp, colors.border, CircleShape)
+                                .border(
+                                    1.dp,
+                                    if (state.appUpdateState is AppUpdateState.Available) colors.seed else colors.border,
+                                    CircleShape,
+                                )
                                 .clickable { showSettings = true },
                             contentAlignment = Alignment.Center,
                         ) {
                             Icon(
                                 imageVector = AppIcons.Settings,
                                 contentDescription = "Settings",
-                                tint = colors.text,
+                                tint = if (state.appUpdateState is AppUpdateState.Available) colors.seed else colors.text,
                                 modifier = Modifier.size(20.dp),
                             )
                         }
@@ -361,6 +370,7 @@ private fun TranssionOtaApp(controller: MainController) {
                 SettingsSheetContent(
                     state = state,
                     colors = colors,
+                    appVersion = remember { UpdateChecker.currentVersion(context) },
                     onSetThemeMode = { controller.setThemeMode(it) },
                     onSaveCatalogUrl = { controller.setCatalogUrl(it) },
                     onReplayIntro = {
@@ -368,6 +378,37 @@ private fun TranssionOtaApp(controller: MainController) {
                         outroProgress = 0f
                         introPlayId++
                         showIntro = true
+                    },
+                    onCheckAppUpdate = { controller.checkAppUpdate(silentIfUpToDate = false) },
+                    onDownloadAppUpdate = { avail -> controller.downloadAppUpdate(avail) },
+                    onCancelAppUpdate = { controller.cancelAppUpdateDownload() },
+                    onInstallAppUpdate = { controller.installDownloadedUpdate() },
+                    onOpenUrl = { url ->
+                        runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
+                    },
+                    onDonateUpi = {
+                        val upiUri = Uri.parse(
+                            "upi://pay?pa=${UpdateChecker.UPI_ID}&pn=Arundhara%20Mods&tn=Support%20Transsion%20OTA&cu=INR",
+                        )
+                        val launched = runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, upiUri)) }.isSuccess
+                        if (!launched) {
+                            copyText(context, "UPI ID", UpdateChecker.UPI_ID, "Copied UPI ID: ${UpdateChecker.UPI_ID}")
+                        }
+                    },
+                    onCopyUpi = {
+                        copyText(context, "UPI ID", UpdateChecker.UPI_ID, "Copied: ${UpdateChecker.UPI_ID}")
+                    },
+                    onSubmitDevice = {
+                        val title = Uri.encode("Add device: ${Build.BRAND} ${Build.MODEL} (${Build.DEVICE})")
+                        val body = Uri.encode(
+                            "### Transsion Device Submission\n" +
+                                "- **Brand / Model:** `${Build.BRAND}` / `${Build.MODEL}`\n" +
+                                "- **Device / Product:** `${Build.DEVICE}` / `${Build.PRODUCT}`\n" +
+                                "- **Android / SDK:** `${Build.VERSION.RELEASE}` / `${Build.VERSION.SDK_INT}`\n" +
+                                "- **Security Patch:** `${Build.VERSION.SECURITY_PATCH}`\n",
+                        )
+                        val issueUrl = "${UpdateChecker.repoWebUrl()}/issues/new?title=$title&body=$body"
+                        runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(issueUrl))) }
                     },
                     onCopyAdbCommand = {
                         copyText(

@@ -4,21 +4,16 @@ Free, open-source **Full T-Card OTA** finder and SHA-256 verified firmware image
 
 Designed as a universal tool — run it on **any Android phone** (even when your Infinix, TECNO, or Itel device is bricked or won't boot) using built-in synthetic device profiles. When opened directly on an Infinix, TECNO, or Itel phone, it auto-detects the device from `android.os.Build`. No root required, zero ads, no embedded secrets or tokens.
 
-## What's New in v1.3.3
+## What's New in v1.4.0
 
-- **Cute Bubu & Dudu × Transsion Adaptive Icon (`Option 11A`)** — soft mint-cyan jelly shield featuring **Infinix**, **TECNO**, and **itel** badges, safe across `72dp` Circle, Squircle, and Rounded masks.
-- **Liquid Glass UI & Animations** (`BubuGlass` design system inspired by our sibling detector app):
-  - Translucent Liquid Glass cards with soft radial ambient backdrop (`System` / `Dark` / `Light`).
-  - Clean **3-tab Floating Glass Pill Dock** (**Updates · Devices · Partitions**) with spring-sliding active pill, drag-to-switch, `HorizontalPager` swipe, and scroll auto-hide.
-  - **iOS/HyperOS-style rubber-band overscroll** across all 3 tabs.
-  - **Interactive peeking Bubu & Dudu mascot** (always on; tap to hop, reacts to idle/checking/found/warn/error) + skippable walking launch intro.
-- **100% Real-Time Progress Overlay** — zero fake loops or oscillating percentages; streams manifest bytes in 16 KB chunks and shows real `bytesRead / totalBytes`, real stage ticks, and actual HTTP events.
-- **Separate Actions on Updates Card** — **`Extract Images`** (HTTP Range manifest + selective partition extraction), **`Download Full OTA`** (system `DownloadManager` directly to `Downloads/TranssionOTAFinder/`), and **`Copy Link`** (`"Link copied"` toast).
-- **Clean Settings Bottom Sheet** — Appearance mode, optional Archive Catalog URL, `Replay Intro`, and collapsed `Advanced` ADB/Logcat URL grabber.
+- **Signed Release Build** — official `Arundhara Mods` release APK (`Transsion-OTA-v1.4.0.apk`, `8.2 MB`, no debug build tag).
+- **Built-in GitHub Release Updater** — checks `Pritam34/transsion-ota-finder/releases/latest` quietly on launch (and manually in **Settings & About**), downloads via HTTPS with real byte progress, verifies package name, and launches the system installer via scoped `FileProvider`.
+- **About & Support Section** — GitHub, Telegram (`@arundhara`), Donate via UPI (`arundhara@upi` + Copy), and `Submit This Device` (pre-filled GitHub Issue).
+- **Expanded Verified Catalog (`49 models / 87 regions`)** — added **Infinix Note 50X 5G+** (`X6857-OP` Global `9106.5 MB` & `X6857B-IN` India `8097.4 MB`), **Note 50S 5G+** (`X6870`), **Note 50 Pro+ 5G** (`X6856`), **GT 30 5G** (`X6876`), **Hot 60 Pro+** (`X6886`), and `X6858-RU`.
 
 ## Highlights
 
-- **43 live-verified models / 75 region presets** bundled in [catalog/models_presets.json](catalog/models_presets.json) (**Infinix:** 17/31 · **TECNO:** 24/42 · **Itel:** 2/2).
+- **49 live-verified models / 87 region presets** bundled in [catalog/models_presets.json](catalog/models_presets.json) (**Infinix:** 23/43 · **TECNO:** 24/42 · **Itel:** 2/2).
 - **Step-by-step home screen:** `Company` → `Model` → `Region (+ Custom)` → `Version (Latest / Try Older)`.
 - **Pure-Kotlin HTTP Range + ZIP64 + `CrAU v2` extractor:** fetches only ~400 KB for the manifest; extracts `REPLACE`, `REPLACE_BZ`, `REPLACE_XZ`, `REPLACE_ZSTD`, `ZERO`, and `DISCARD`.
 - **Strict SHA-256 verification** on every operation blob and final `.img` before atomic save (`.img`, `.img.sha256`, `metadata.json`). Temp `.part` files are deleted immediately on mismatch.
@@ -28,7 +23,7 @@ Designed as a universal tool — run it on **any Android phone** (even when your
 
 ```text
 transsion-ota-finder/
-├── android-app/              # Kotlin + Jetpack Compose Liquid Glass Android app (v1.3.3)
+├── android-app/              # Kotlin + Jetpack Compose Liquid Glass Android app (v1.4.0)
 ├── ota_finder/               # Zero-dep Python 3.14 CLI (Check-in, CrAU v2 Range extractor, catalog)
 ├── catalog/
 │   ├── models.json           # GitHub-hosted verified image archive index
