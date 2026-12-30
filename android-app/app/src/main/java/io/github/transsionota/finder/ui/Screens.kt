@@ -1,8 +1,15 @@
 package io.github.transsionota.finder.ui
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -20,6 +27,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -27,14 +35,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -53,13 +55,16 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.transsionota.finder.core.DeviceProfile
 import io.github.transsionota.finder.core.PartitionManifest
+import io.github.transsionota.finder.core.RegionPreset
+import io.github.transsionota.finder.core.TranssionPreset
+import io.github.transsionota.finder.core.VerifyFileResult
 import io.github.transsionota.finder.core.formatBytes
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -86,51 +91,6 @@ private fun formatUnixDate(sec: Long): String {
     }.getOrDefault("Unknown")
 }
 
-@Composable
-private fun StatusPill(
-    text: String,
-    containerColor: Color,
-    contentColor: Color,
-) {
-    Surface(
-        color = containerColor,
-        contentColor = contentColor,
-        shape = RoundedCornerShape(999.dp),
-    ) {
-        Text(
-            text = text,
-            style = MaterialTheme.typography.labelMedium,
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-            maxLines = 1,
-        )
-    }
-}
-
-@Composable
-private fun InfoTile(label: String, value: String, modifier: Modifier = Modifier) {
-    Surface(
-        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
-        shape = RoundedCornerShape(12.dp),
-        modifier = modifier,
-    ) {
-        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
-            Text(
-                text = label,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Spacer(Modifier.height(2.dp))
-            Text(
-                text = value,
-                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
-                color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-    }
-}
-
 private fun regionDisplayName(code: String): String = when (code.uppercase()) {
     "OP" -> "OP · Open"
     "IN" -> "IN · India"
@@ -143,23 +103,109 @@ private fun regionDisplayName(code: String): String = when (code.uppercase()) {
     else -> code.uppercase()
 }
 
+@Composable
+private fun StatusPill(text: String, bg: Color, fg: Color) {
+    Surface(color = bg, contentColor = fg, shape = CircleShape) {
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelMedium,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+            maxLines = 1,
+            softWrap = false,
+        )
+    }
+}
+
+@Composable
+private fun GlassChip(
+    label: String,
+    selected: Boolean,
+    colors: GlassColors,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    accentOverride: Color? = null,
+) {
+    val shape = CircleShape
+    val chipMod = if (selected) {
+        modifier
+            .height(38.dp)
+            .clip(shape)
+            .then(
+                if (accentOverride != null) {
+                    Modifier.background(accentOverride.copy(alpha = 0.22f)).border(1.dp, accentOverride, shape)
+                } else {
+                    Modifier.appAccentSurface(colors, shape)
+                },
+            )
+            .clickable(onClick = onClick)
+    } else {
+        modifier
+            .height(38.dp)
+            .clip(shape)
+            .background(colors.surfaceSoft)
+            .border(1.dp, colors.border, shape)
+            .clickable(onClick = onClick)
+    }
+    val fg = when {
+        selected && accentOverride != null -> accentOverride
+        selected -> onAccentColor(colors.seed)
+        else -> colors.text.copy(alpha = 0.88f)
+    }
+    Box(modifier = chipMod.padding(horizontal = 12.dp), contentAlignment = Alignment.Center) {
+        Text(
+            text = label,
+            color = fg,
+            fontSize = 12.5.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+            maxLines = 1,
+            softWrap = false,
+            textAlign = TextAlign.Center,
+        )
+    }
+}
+
+@Composable
+private fun InfoTile(label: String, value: String, colors: GlassColors, modifier: Modifier = Modifier) {
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(16.dp))
+            .background(colors.surfaceSoft)
+            .border(1.dp, colors.border.copy(alpha = 0.55f), RoundedCornerShape(16.dp))
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+    ) {
+        Column {
+            Text(text = label, style = MaterialTheme.typography.bodySmall, color = colors.muted)
+            Spacer(Modifier.height(2.dp))
+            Text(
+                text = value,
+                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                color = colors.text,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
 // =========================================================================
-// TAB 1: UPDATES (Oxygen Updater-inspired step-by-step home screen)
+// TAB 1: UPDATES (Clean Liquid Glass home with Bubu & Dudu mascot!)
 // =========================================================================
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun UpdatesScreen(
     state: AppUiState,
+    colors: GlassColors,
+    listState: LazyListState,
     onSelectBrand: (String) -> Unit,
-    onSelectModel: (io.github.transsionota.finder.core.TranssionPreset) -> Unit,
-    onSelectRegion: (io.github.transsionota.finder.core.RegionPreset) -> Unit,
+    onSelectModel: (TranssionPreset) -> Unit,
+    onSelectRegion: (RegionPreset) -> Unit,
     onApplyCustomRegion: (String) -> Unit,
     onSetVersionMode: (VersionMode) -> Unit,
     onCheckUpdate: () -> Unit,
     onCopyLink: (String) -> Unit,
-    onInspectOta: (String) -> Unit,
-    onOpenSubmission: () -> Unit,
+    onDownloadFullOta: (String, String) -> Unit,
+    onExtractImages: (String) -> Unit,
 ) {
     var changelogExpanded by remember { mutableStateOf(true) }
     var showModelPicker by remember { mutableStateOf(false) }
@@ -168,315 +214,259 @@ fun UpdatesScreen(
     val res = state.checkinResult
     val manifest = state.manifest
     val currentPreset = state.selectedPreset
+    val cardShape = RoundedCornerShape(colors.cardRadiusDp.dp)
 
     LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
+        state = listState,
+        modifier = Modifier
+            .fillMaxSize()
+            .rubberBandOverscroll(),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 108.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        // Universal mode notice when running on non-Transsion phone
-        if (!state.isHostTranssion) {
-            item {
-                Surface(
-                    color = AppColors.SkyContainer.copy(alpha = 0.85f),
-                    border = BorderStroke(1.dp, AppColors.Sky.copy(alpha = 0.35f)),
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Icon(
-                            AppIcons.Devices,
-                            contentDescription = null,
-                            tint = AppColors.Sky,
-                            modifier = Modifier.size(18.dp),
-                        )
-                        Spacer(Modifier.width(10.dp))
-                        Text(
-                            text = "Universal mode on ${state.hostDeviceSummary} — select any Transsion model below.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurface,
-                        )
-                    }
-                }
+        // Subtle status pill (auto-detected Transsion OR universal mode)
+        item {
+            val pillBg = if (state.isHostTranssion) colors.pass.copy(alpha = 0.16f) else colors.seed2.copy(alpha = 0.15f)
+            val pillFg = if (state.isHostTranssion) colors.pass else colors.seed2
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(pillBg)
+                    .border(1.dp, pillFg.copy(alpha = 0.35f), RoundedCornerShape(16.dp))
+                    .padding(horizontal = 13.dp, vertical = 9.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    imageVector = if (state.isHostTranssion) AppIcons.CheckCircle else AppIcons.Devices,
+                    contentDescription = null,
+                    tint = pillFg,
+                    modifier = Modifier.size(16.dp),
+                )
+                Spacer(Modifier.width(9.dp))
+                Text(
+                    text = if (state.isHostTranssion) {
+                        "Auto-detected: ${state.hostDeviceSummary}"
+                    } else {
+                        "Universal mode · ${state.hostDeviceSummary}"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.text,
+                    maxLines = 2,
+                )
             }
         }
 
-        // Step-by-Step Selector Card: 1) Company -> 2) Model -> 3) Region -> 4) Version Mode
+        // Main Hero Setup Card with peeking interactive Bubu & Dudu mascot!
         item {
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                shape = RoundedCornerShape(20.dp),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Column(modifier = Modifier.padding(18.dp)) {
-                    // STEP 1: Company / Brand
-                    Text(
-                        text = "1. Company",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Spacer(Modifier.height(6.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                    BearDuoPeek(mood = state.bearMood)
+                }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .appCardSurface(colors = colors, shape = cardShape)
+                        .padding(18.dp),
+                ) {
+                    // 1. Company
+                    Text("Company", style = MaterialTheme.typography.labelMedium, color = colors.muted)
+                    Spacer(Modifier.height(7.dp))
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         listOf("Infinix", "TECNO", "Itel").forEach { brand ->
-                            val selected = state.selectedBrand.equals(brand, ignoreCase = true)
-                            FilterChip(
-                                selected = selected,
+                            GlassChip(
+                                label = brand,
+                                selected = state.selectedBrand.equals(brand, ignoreCase = true),
+                                colors = colors,
                                 onClick = { onSelectBrand(brand) },
-                                label = {
-                                    Text(
-                                        text = brand,
-                                        maxLines = 1,
-                                        softWrap = false,
-                                        style = MaterialTheme.typography.labelMedium,
-                                        modifier = Modifier.fillMaxWidth(),
-                                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                                    )
-                                },
                                 modifier = Modifier.weight(1f),
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
-                                    selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                                ),
                             )
                         }
                     }
 
-                    Spacer(Modifier.height(12.dp))
+                    Spacer(Modifier.height(14.dp))
 
-                    // STEP 2: Device Model Dropdown Picker
-                    Text(
-                        text = "2. Model",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Spacer(Modifier.height(6.dp))
-                    Surface(
-                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                        shape = RoundedCornerShape(14.dp),
+                    // 2. Model Picker
+                    Text("Model", style = MaterialTheme.typography.labelMedium, color = colors.muted)
+                    Spacer(Modifier.height(7.dp))
+                    Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable { showModelPicker = true },
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(colors.surfaceSoft)
+                            .border(1.dp, colors.border, RoundedCornerShape(16.dp))
+                            .clickable { showModelPicker = true }
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = currentPreset?.marketName ?: (profile?.model ?: "Choose model"),
-                                    style = MaterialTheme.typography.titleMedium,
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Text(
-                                    text = "${profile?.device ?: "-"} · ${profile?.product ?: "-"}",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
+                        Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "Select ▾",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.primary,
+                                text = currentPreset?.marketName ?: (profile?.model ?: "Choose model"),
+                                style = MaterialTheme.typography.titleMedium,
+                                color = colors.text,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = "${profile?.device ?: "-"} · ${profile?.product ?: "-"}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.muted,
                             )
                         }
+                        Text(
+                            text = "Select ▾",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = colors.seed,
+                        )
                     }
 
-                    Spacer(Modifier.height(12.dp))
+                    Spacer(Modifier.height(14.dp))
 
-                    // STEP 3: Region Selector
-                    Text(
-                        text = "3. Region",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Spacer(Modifier.height(6.dp))
+                    // 3. Region
+                    Text("Region", style = MaterialTheme.typography.labelMedium, color = colors.muted)
+                    Spacer(Modifier.height(7.dp))
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         currentPreset?.regions.orEmpty().forEach { reg ->
                             val selected = state.customRegionSuffix.isBlank() && state.selectedRegion?.product == reg.product
-                            FilterChip(
+                            GlassChip(
+                                label = regionDisplayName(reg.region),
                                 selected = selected,
+                                colors = colors,
                                 onClick = { onSelectRegion(reg) },
-                                label = { Text(regionDisplayName(reg.region), maxLines = 1) },
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = MaterialTheme.colorScheme.primary,
-                                    selectedLabelColor = MaterialTheme.colorScheme.onPrimary,
-                                ),
                             )
                         }
-                        FilterChip(
+                        GlassChip(
+                            label = if (state.customRegionSuffix.isNotBlank()) "Custom: ${state.customRegionSuffix}" else "+ Custom",
                             selected = state.customRegionSuffix.isNotBlank(),
+                            colors = colors,
+                            accentOverride = colors.warn,
                             onClick = { showCustomRegionDialog = true },
-                            label = {
-                                Text(
-                                    text = if (state.customRegionSuffix.isNotBlank()) {
-                                        "Custom: ${state.customRegionSuffix}"
-                                    } else {
-                                        "+ Custom"
-                                    },
-                                    maxLines = 1,
-                                )
-                            },
-                            colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = AppColors.AmberContainer,
-                                selectedLabelColor = AppColors.Amber,
-                            ),
                         )
                     }
 
-                    Spacer(Modifier.height(12.dp))
+                    Spacer(Modifier.height(14.dp))
 
-                    // STEP 4: Version Mode (Latest vs Try Older)
-                    Text(
-                        text = "4. Version",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Spacer(Modifier.height(6.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
+                    // 4. Version (Latest / Try Older)
+                    Text("Version", style = MaterialTheme.typography.labelMedium, color = colors.muted)
+                    Spacer(Modifier.height(7.dp))
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         VersionMode.entries.forEach { mode ->
-                            val selected = state.versionMode == mode
-                            FilterChip(
-                                selected = selected,
+                            GlassChip(
+                                label = mode.label,
+                                selected = state.versionMode == mode,
+                                colors = colors,
+                                accentOverride = if (mode == VersionMode.TRY_OLDER) colors.warn else null,
                                 onClick = { onSetVersionMode(mode) },
-                                label = {
-                                    Text(
-                                        text = mode.label,
-                                        maxLines = 1,
-                                        modifier = Modifier.fillMaxWidth(),
-                                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                                    )
-                                },
                                 modifier = Modifier.weight(1f),
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = if (mode == VersionMode.LATEST) {
-                                        MaterialTheme.colorScheme.primaryContainer
-                                    } else {
-                                        AppColors.AmberContainer
-                                    },
-                                    selectedLabelColor = if (mode == VersionMode.LATEST) {
-                                        MaterialTheme.colorScheme.onPrimaryContainer
-                                    } else {
-                                        AppColors.Amber
-                                    },
-                                ),
                             )
                         }
                     }
 
-                    Spacer(Modifier.height(16.dp))
+                    Spacer(Modifier.height(18.dp))
 
-                    Button(
-                        onClick = onCheckUpdate,
-                        enabled = !state.isChecking && profile != null,
+                    // Liquid Glass Primary CTA
+                    Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(50.dp),
-                        shape = RoundedCornerShape(14.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = MaterialTheme.colorScheme.primary,
-                            contentColor = MaterialTheme.colorScheme.onPrimary,
-                            disabledContainerColor = MaterialTheme.colorScheme.primaryContainer,
-                            disabledContentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                        ),
+                            .height(52.dp)
+                            .appAccentSurface(colors, RoundedCornerShape(16.dp))
+                            .clickable(enabled = !state.isChecking && profile != null) { onCheckUpdate() },
+                        contentAlignment = Alignment.Center,
                     ) {
-                        if (state.isChecking) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(18.dp),
-                                strokeWidth = 2.dp,
-                                color = MaterialTheme.colorScheme.primary,
-                            )
-                            Spacer(Modifier.width(10.dp))
-                            Text(
-                                text = if (state.versionMode == VersionMode.LATEST) {
-                                    "Checking Google Check-in…"
-                                } else {
-                                    "Sweeping SDK 32–35 & Archive…"
-                                },
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                        } else {
-                            Icon(AppIcons.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(8.dp))
-                            Text(
-                                text = if (state.versionMode == VersionMode.LATEST) {
-                                    "Check Latest Full OTA"
-                                } else {
-                                    "Try Older Versions"
-                                },
-                                fontWeight = FontWeight.SemiBold,
-                            )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (state.isChecking) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    strokeWidth = 2.dp,
+                                    color = onAccentColor(colors.seed),
+                                )
+                                Spacer(Modifier.width(10.dp))
+                                Text(
+                                    text = "Checking…",
+                                    color = onAccentColor(colors.seed),
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 15.sp,
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = AppIcons.Refresh,
+                                    contentDescription = null,
+                                    tint = onAccentColor(colors.seed),
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    text = if (state.versionMode == VersionMode.LATEST) "Check Latest Full OTA" else "Try Older Versions",
+                                    color = onAccentColor(colors.seed),
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 15.sp,
+                                )
+                            }
                         }
                     }
                 }
             }
         }
 
-        // Older versions scan note & candidate list (shown in Try Older mode)
+        // GitHub Cache hit banner (only shown when actually found!)
+        if (state.catalogMatch?.found == true) {
+            val match = state.catalogMatch
+            item {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .appCardSurface(colors, RoundedCornerShape(18.dp), borderTint = colors.pass)
+                        .padding(14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(AppIcons.Shield, contentDescription = null, tint = colors.pass, modifier = Modifier.size(20.dp))
+                    Spacer(Modifier.width(10.dp))
+                    Column {
+                        Text("Cached Verified Images Ready", style = MaterialTheme.typography.labelMedium, color = colors.pass)
+                        Text(match.statusMessage, style = MaterialTheme.typography.bodySmall, color = colors.muted)
+                    }
+                }
+            }
+        }
+
+        // Older Versions Result Card
         if (state.olderSearchNote != null) {
             item {
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                    border = BorderStroke(1.dp, AppColors.Amber.copy(alpha = 0.5f)),
-                    shape = RoundedCornerShape(16.dp),
-                    modifier = Modifier.fillMaxWidth(),
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .appCardSurface(colors, cardShape, borderTint = colors.warn)
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(
-                            text = "Older Versions Result",
-                            style = MaterialTheme.typography.titleMedium,
-                            color = AppColors.Amber,
-                        )
-                        Text(
-                            text = state.olderSearchNote,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        state.olderCandidates.forEach { item ->
-                            Surface(
-                                color = MaterialTheme.colorScheme.background,
-                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                                shape = RoundedCornerShape(12.dp),
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                        StatusPill(
-                                            text = item.source,
-                                            containerColor = AppColors.SkyContainer,
-                                            contentColor = AppColors.Sky,
-                                        )
-                                        if (item.size.isNotBlank()) {
-                                            StatusPill(
-                                                text = item.size,
-                                                containerColor = MaterialTheme.colorScheme.surfaceVariant,
-                                                contentColor = MaterialTheme.colorScheme.onSurface,
-                                            )
-                                        }
-                                    }
-                                    Text(item.title, style = MaterialTheme.typography.labelMedium)
-                                    if (item.url.isNotBlank()) {
-                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                            TextButton(onClick = { onInspectOta(item.url) }) { Text("Extract") }
-                                            TextButton(onClick = { onCopyLink(item.url) }) { Text("Copy Link") }
-                                        }
-                                    }
+                    Text("Older Versions", style = MaterialTheme.typography.titleMedium, color = colors.warn)
+                    Text(state.olderSearchNote, style = MaterialTheme.typography.bodySmall, color = colors.muted)
+                    state.olderCandidates.forEach { item ->
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(colors.surfaceSoft)
+                                .border(1.dp, colors.border.copy(alpha = 0.5f), RoundedCornerShape(14.dp))
+                                .padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                StatusPill(item.source, colors.seed2.copy(alpha = 0.18f), colors.seed2)
+                                if (item.size.isNotBlank()) {
+                                    StatusPill(item.size, colors.surfaceSolid, colors.text)
+                                }
+                            }
+                            Text(item.title, style = MaterialTheme.typography.labelMedium, color = colors.text)
+                            if (item.url.isNotBlank()) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    TextButton(onClick = { onExtractImages(item.url) }) { Text("Extract Images") }
+                                    TextButton(onClick = { onDownloadFullOta(item.url, item.title) }) { Text("Download Full") }
+                                    TextButton(onClick = { onCopyLink(item.url) }) { Text("Copy") }
                                 }
                             }
                         }
@@ -485,104 +475,50 @@ fun UpdatesScreen(
             }
         }
 
-        // GitHub Cache Status Banner (if configured / checked)
-        if (state.catalogMatch != null) {
-            val match = state.catalogMatch
-            item {
-                Surface(
-                    color = if (match.found) AppColors.EmeraldContainer.copy(alpha = 0.7f)
-                    else MaterialTheme.colorScheme.surface,
-                    border = BorderStroke(
-                        1.dp,
-                        if (match.found) AppColors.Emerald.copy(alpha = 0.5f)
-                        else MaterialTheme.colorScheme.outline,
-                    ),
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Row(
-                        modifier = Modifier.padding(14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Icon(
-                            AppIcons.Shield,
-                            contentDescription = null,
-                            tint = if (match.found) AppColors.Emerald else MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(20.dp),
-                        )
-                        Spacer(Modifier.width(10.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = if (match.found) "GitHub Cache HIT — Verified Images Available"
-                                else "GitHub Cache Status",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurface,
-                            )
-                            Text(
-                                text = match.statusMessage,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                    }
-                }
-            }
-        }
-
-        // Error card if Check-in failed
+        // Error card
         if (state.checkinError != null) {
             item {
-                Surface(
-                    color = MaterialTheme.colorScheme.errorContainer,
-                    shape = RoundedCornerShape(16.dp),
-                    modifier = Modifier.fillMaxWidth(),
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .appCardSurface(colors, cardShape, borderTint = colors.err)
+                        .padding(16.dp),
                 ) {
-                    Column(modifier = Modifier.padding(16.dp)) {
-                        Text(
-                            text = "Check-in Failed",
-                            style = MaterialTheme.typography.titleMedium,
-                            color = MaterialTheme.colorScheme.error,
-                        )
-                        Spacer(Modifier.height(4.dp))
-                        Text(
-                            text = state.checkinError,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurface,
-                        )
-                    }
+                    Text("Could not reach update server", style = MaterialTheme.typography.titleMedium, color = colors.err)
+                    Spacer(Modifier.height(4.dp))
+                    Text(state.checkinError, style = MaterialTheme.typography.bodySmall, color = colors.text)
                 }
             }
         }
 
-        // Main Update Hero Card (Oxygen Updater style)
+        // Clean Consumer OTA Result Card (with Extract Images + Download Full OTA + Copy Link!)
         if (res != null && res.hasUpdate) {
             item {
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                    border = BorderStroke(1.dp, AppColors.Emerald.copy(alpha = 0.45f)),
-                    shape = RoundedCornerShape(20.dp),
-                    modifier = Modifier.fillMaxWidth(),
+                AnimatedVisibility(
+                    visible = true,
+                    enter = fadeIn() + expandVertically(spring(dampingRatio = 0.8f, stiffness = Spring.StiffnessMediumLow)),
                 ) {
-                    Column(modifier = Modifier.padding(18.dp)) {
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            val badgeLabel = when {
-                                manifest != null -> "${manifest.otaTypeLabel} OTA"
-                                res.isFullHint -> "FULL T-Card"
-                                else -> "OTA AVAILABLE"
-                            }
-                            val isFull = manifest?.isIncremental == false || (manifest == null && res.isFullHint)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .appCardSurface(colors, cardShape, borderTint = colors.seed)
+                            .padding(18.dp),
+                    ) {
+                        val isFull = manifest?.isIncremental == false || (manifest == null && res.isFullHint)
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             StatusPill(
-                                text = badgeLabel,
-                                containerColor = if (isFull) AppColors.EmeraldContainer else AppColors.AmberContainer,
-                                contentColor = if (isFull) AppColors.Emerald else AppColors.Amber,
+                                text = when {
+                                    manifest != null -> "${manifest.otaTypeLabel} OTA"
+                                    res.isFullHint -> "FULL T-Card"
+                                    else -> "OTA AVAILABLE"
+                                },
+                                bg = (if (isFull) colors.pass else colors.warn).copy(alpha = 0.18f),
+                                fg = if (isFull) colors.pass else colors.warn,
                             )
                             StatusPill(
-                                text = "Google Check-in",
-                                containerColor = AppColors.SkyContainer,
-                                contentColor = AppColors.Sky,
+                                text = profile?.product ?: "Transsion",
+                                bg = colors.seed2.copy(alpha = 0.16f),
+                                fg = colors.seed2,
                             )
                         }
 
@@ -590,88 +526,79 @@ fun UpdatesScreen(
                         Text(
                             text = res.updateTitle.ifBlank { "Transsion OTA Package" },
                             style = MaterialTheme.typography.titleLarge,
-                            color = MaterialTheme.colorScheme.onSurface,
+                            color = colors.text,
                         )
 
                         Spacer(Modifier.height(14.dp))
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             InfoTile(
                                 label = "Package Size",
-                                value = res.updateSize.ifBlank {
-                                    manifest?.let { formatBytes(it.archiveSize) } ?: "Check manifest"
-                                },
+                                value = res.updateSize.ifBlank { manifest?.let { formatBytes(it.archiveSize) } ?: "Check manifest" },
+                                colors = colors,
                                 modifier = Modifier.weight(1f),
                             )
                             InfoTile(
-                                label = "Build Timestamp",
-                                value = manifest?.let { formatUnixDate(it.maxTimestamp) } ?: "Inspect to read",
+                                label = "Build Date",
+                                value = manifest?.let { formatUnixDate(it.maxTimestamp) } ?: "Tap Extract Images",
+                                colors = colors,
                                 modifier = Modifier.weight(1f),
                             )
                         }
 
-                        Spacer(Modifier.height(14.dp))
-                        Text(
-                            text = "Direct Google OTA URL",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Spacer(Modifier.height(4.dp))
-                        Surface(
-                            color = MaterialTheme.colorScheme.background,
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                            shape = RoundedCornerShape(10.dp),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Text(
-                                text = res.primaryUrl,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurface,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.padding(10.dp),
-                            )
-                        }
+                        Spacer(Modifier.height(16.dp))
 
-                        Spacer(Modifier.height(14.dp))
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        // Primary row: Extract Images (HTTP Range)
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .appAccentSurface(colors, RoundedCornerShape(14.dp))
+                                .clickable { onExtractImages(res.primaryUrl) },
+                            contentAlignment = Alignment.Center,
                         ) {
-                            Button(
-                                onClick = { onInspectOta(res.primaryUrl) },
-                                modifier = Modifier
-                                    .weight(1.25f)
-                                    .height(46.dp),
-                                contentPadding = PaddingValues(horizontal = 12.dp),
-                                shape = RoundedCornerShape(12.dp),
-                            ) {
-                                Icon(AppIcons.Layers, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("Extract boot.img", maxLines = 1, softWrap = false)
-                            }
-                            OutlinedButton(
-                                onClick = { onCopyLink(res.primaryUrl) },
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(46.dp),
-                                contentPadding = PaddingValues(horizontal = 12.dp),
-                                shape = RoundedCornerShape(12.dp),
-                            ) {
-                                Icon(AppIcons.Copy, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("Copy Link", maxLines = 1, softWrap = false)
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(AppIcons.Layers, contentDescription = null, tint = onAccentColor(colors.seed), modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text("Extract Images", color = onAccentColor(colors.seed), fontWeight = FontWeight.SemiBold, fontSize = 14.5.sp)
                             }
                         }
 
-                        Spacer(Modifier.height(8.dp))
-                        TextButton(
-                            onClick = onOpenSubmission,
-                            modifier = Modifier.align(Alignment.End),
-                        ) {
-                            Text("Catalog / GitHub Submission JSON")
+                        Spacer(Modifier.height(10.dp))
+
+                        // Secondary row: Download Full OTA (.zip) + Copy Link
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Box(
+                                modifier = Modifier
+                                    .weight(1.35f)
+                                    .height(44.dp)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(colors.surfaceSoft)
+                                    .border(1.dp, colors.seed.copy(alpha = 0.55f), RoundedCornerShape(14.dp))
+                                    .clickable { onDownloadFullOta(res.primaryUrl, res.updateTitle) },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(AppIcons.Package, contentDescription = null, tint = colors.seed, modifier = Modifier.size(17.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Download Full OTA", color = colors.text, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, maxLines = 1, softWrap = false)
+                                }
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .weight(0.95f)
+                                    .height(44.dp)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(colors.surfaceSoft)
+                                    .border(1.dp, colors.border, RoundedCornerShape(14.dp))
+                                    .clickable { onCopyLink(res.primaryUrl) },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(AppIcons.Copy, contentDescription = null, tint = colors.muted, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Copy Link", color = colors.text, fontWeight = FontWeight.Medium, fontSize = 13.sp, maxLines = 1, softWrap = false)
+                                }
+                            }
                         }
                     }
                 }
@@ -680,137 +607,45 @@ fun UpdatesScreen(
             // Expandable Changelog Card
             if (res.updateDescription.isNotBlank()) {
                 item {
-                    Card(
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                        shape = RoundedCornerShape(18.dp),
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable { changelogExpanded = !changelogExpanded },
+                            .appCardSurface(colors, cardShape)
+                            .clickable { changelogExpanded = !changelogExpanded }
+                            .padding(16.dp),
                     ) {
-                        Column(modifier = Modifier.padding(16.dp)) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text("Changelog", style = MaterialTheme.typography.titleMedium)
-                                Text(
-                                    text = if (changelogExpanded) "Hide" else "Show",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.primary,
-                                )
-                            }
-                            AnimatedVisibility(visible = changelogExpanded) {
-                                Column {
-                                    Spacer(Modifier.height(8.dp))
-                                    Text(
-                                        text = stripHtmlSimple(res.updateDescription),
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text("What's New", style = MaterialTheme.typography.titleMedium, color = colors.text)
+                            Text(if (changelogExpanded) "Hide" else "Show", style = MaterialTheme.typography.labelMedium, color = colors.seed)
+                        }
+                        AnimatedVisibility(visible = changelogExpanded, enter = fadeIn() + expandVertically(), exit = fadeOut() + shrinkVertically()) {
+                            Column {
+                                Spacer(Modifier.height(8.dp))
+                                Text(stripHtmlSimple(res.updateDescription), style = MaterialTheme.typography.bodyMedium, color = colors.muted)
                             }
                         }
                     }
                 }
             }
-        } else if (res != null && !res.hasUpdate) {
+        } else if (res != null && !res.hasUpdate && state.olderSearchNote == null) {
             item {
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                    shape = RoundedCornerShape(18.dp),
-                    modifier = Modifier.fillMaxWidth(),
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .appCardSurface(colors, cardShape, borderTint = colors.warn)
+                        .padding(18.dp),
                 ) {
-                    Column(modifier = Modifier.padding(18.dp)) {
-                        Text("No OTA Returned", style = MaterialTheme.typography.titleMedium)
-                        Spacer(Modifier.height(6.dp))
-                        Text(
-                            text = "Google Check-in responded OK (${res.settings.size} settings), " +
-                                "but returned no OTA URL for ${profile?.product}. Try another region suffix " +
-                                "(e.g. OP, IN, GL, RU) or paste a captured OTA URL in the Devices tab.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                }
-            }
-        } else if (!state.isChecking) {
-            // Friendly Oxygen Updater-style empty state
-            item {
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                    shape = RoundedCornerShape(18.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Column(modifier = Modifier.padding(18.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Box(
-                                modifier = Modifier
-                                    .size(38.dp)
-                                    .clip(CircleShape)
-                                    .background(MaterialTheme.colorScheme.primaryContainer),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Icon(
-                                    AppIcons.Download,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(20.dp),
-                                )
-                            }
-                            Spacer(Modifier.width(12.dp))
-                            Text(
-                                text = "Ready to fetch Full T-Card OTA",
-                                style = MaterialTheme.typography.titleMedium,
-                            )
-                        }
-                        Spacer(Modifier.height(10.dp))
-                        Text(
-                            text = "Tap \"Check for Full OTA Update\" to query Google's Check-in server directly " +
-                                "using synthetic device parameters. No root or Transsion phone required — " +
-                                "extract only boot.img / init_boot.img / vbmeta.img over HTTP Range without " +
-                                "downloading the full 7–10 GB archive.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Spacer(Modifier.height(12.dp))
-                        Text(
-                            text = "${state.presets.size} live-verified Infinix, TECNO & Itel models bundled",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.primary,
-                        )
-                    }
-                }
-            }
-        }
-
-        // Compact inline Debug preview card if showDebugPanel is ON
-        if (state.showDebugPanel && state.debugLogs.isNotEmpty()) {
-            item {
-                val last = state.debugLogs.last()
-                Surface(
-                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Column(modifier = Modifier.padding(12.dp)) {
-                        Text(
-                            text = "Live Debug · ${last.timestamp} [${last.tag}]",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (last.isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
-                        )
-                        Text(
-                            text = last.message,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
+                    Text("No OTA Found", style = MaterialTheme.typography.titleMedium, color = colors.warn)
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = "No update package was returned for ${profile?.product}. Try another region suffix (+ Custom) or paste a direct OTA link in Devices.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.muted,
+                    )
                 }
             }
         }
@@ -822,10 +657,8 @@ fun UpdatesScreen(
             brand = state.selectedBrand,
             models = brandModels,
             selectedId = currentPreset?.id,
-            onSelect = {
-                showModelPicker = false
-                onSelectModel(it)
-            },
+            colors = colors,
+            onSelect = { showModelPicker = false; onSelectModel(it) },
             onDismiss = { showModelPicker = false },
         )
     }
@@ -834,34 +667,533 @@ fun UpdatesScreen(
         CustomRegionDialog(
             productCode = currentPreset?.code ?: "MODEL",
             initialSuffix = state.customRegionSuffix,
-            onApply = {
-                showCustomRegionDialog = false
-                onApplyCustomRegion(it)
-            },
+            onApply = { showCustomRegionDialog = false; onApplyCustomRegion(it) },
             onDismiss = { showCustomRegionDialog = false },
         )
     }
 }
 
+// =========================================================================
+// TAB 2: DEVICES (Searchable catalog + Auto-Detect + Custom + Direct URL)
+// =========================================================================
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun DevicesScreen(
+    state: AppUiState,
+    colors: GlassColors,
+    listState: LazyListState,
+    onBrandFilter: (String) -> Unit,
+    onSearchChange: (String) -> Unit,
+    onSelectPreset: (TranssionPreset, RegionPreset) -> Unit,
+    onAutoDetect: () -> Unit,
+    onOpenCustomDialog: () -> Unit,
+    onDirectUrlChange: (String) -> Unit,
+    onInspectDirectUrl: (String) -> Unit,
+) {
+    val cardShape = RoundedCornerShape(colors.cardRadiusDp.dp)
+    val filtered = remember(state.presets, state.brandFilter, state.deviceSearch) {
+        val q = state.deviceSearch.trim().lowercase()
+        state.presets.filter { p ->
+            val brandOk = state.brandFilter == "All" || p.brand.equals(state.brandFilter, ignoreCase = true)
+            val qOk = q.isEmpty() || p.marketName.lowercase().contains(q) || p.code.lowercase().contains(q) ||
+                p.device.lowercase().contains(q) || p.regions.any { it.product.lowercase().contains(q) }
+            brandOk && qOk
+        }
+    }
+
+    LazyColumn(
+        state = listState,
+        modifier = Modifier
+            .fillMaxSize()
+            .rubberBandOverscroll(),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 108.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        // Direct OTA URL paste card
+        item {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .appCardSurface(colors, cardShape)
+                    .padding(16.dp),
+            ) {
+                Text("Direct OTA Link", style = MaterialTheme.typography.titleMedium, color = colors.text)
+                Spacer(Modifier.height(6.dp))
+                OutlinedTextField(
+                    value = state.directOtaUrlInput,
+                    onValueChange = onDirectUrlChange,
+                    placeholder = { Text("Paste android.googleapis.com .zip URL") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                )
+                Spacer(Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Box(
+                        modifier = Modifier
+                            .height(40.dp)
+                            .appAccentSurface(colors, RoundedCornerShape(12.dp))
+                            .clickable(enabled = state.directOtaUrlInput.startsWith("http")) {
+                                onInspectDirectUrl(state.directOtaUrlInput)
+                            }
+                            .padding(horizontal = 16.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text("Inspect Images", color = onAccentColor(colors.seed), fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                    }
+                    OutlinedButton(onClick = onOpenCustomDialog, shape = RoundedCornerShape(12.dp)) {
+                        Text("Custom Profile", color = colors.text)
+                    }
+                }
+            }
+        }
+
+        // Auto-detect banner when on Transsion hardware
+        if (state.isHostTranssion) {
+            item {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .appCardSurface(colors, RoundedCornerShape(18.dp), borderTint = colors.pass)
+                        .clickable { onAutoDetect() }
+                        .padding(14.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("This Transsion Phone", style = MaterialTheme.typography.labelMedium, color = colors.pass)
+                        Text(state.hostDeviceSummary, style = MaterialTheme.typography.bodySmall, color = colors.text)
+                    }
+                    StatusPill("USE", colors.pass.copy(alpha = 0.2f), colors.pass)
+                }
+            }
+        }
+
+        // Search & brand chips
+        item {
+            OutlinedTextField(
+                value = state.deviceSearch,
+                onValueChange = onSearchChange,
+                leadingIcon = { Icon(AppIcons.Search, contentDescription = null, modifier = Modifier.size(20.dp)) },
+                placeholder = { Text("Search GT 30 Pro, Camon 40, S25…") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(16.dp),
+            )
+            Spacer(Modifier.height(10.dp))
+            Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf("All", "Infinix", "TECNO", "Itel").forEach { brand ->
+                    val count = if (brand == "All") state.presets.size else state.presets.count { it.brand.equals(brand, ignoreCase = true) }
+                    GlassChip(
+                        label = "$brand ($count)",
+                        selected = state.brandFilter.equals(brand, ignoreCase = true),
+                        colors = colors,
+                        onClick = { onBrandFilter(brand) },
+                    )
+                }
+            }
+        }
+
+        items(filtered, key = { it.id }) { preset ->
+            val isSel = state.selectedPreset?.id == preset.id
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .appCardSurface(colors, RoundedCornerShape(20.dp), borderTint = if (isSel) colors.seed else null)
+                    .padding(14.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(preset.marketName, style = MaterialTheme.typography.titleMedium, color = colors.text)
+                        Text("${preset.device} · ${preset.code}", style = MaterialTheme.typography.bodySmall, color = colors.muted)
+                    }
+                    StatusPill(preset.brand, colors.surfaceSoft, colors.muted)
+                }
+                Spacer(Modifier.height(10.dp))
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    preset.regions.forEach { reg ->
+                        val active = isSel && state.selectedRegion?.product == reg.product
+                        GlassChip(
+                            label = if (reg.lastKnownSize.isNotBlank()) "${reg.region} · ${reg.lastKnownSize}" else reg.region,
+                            selected = active,
+                            colors = colors,
+                            onClick = { onSelectPreset(preset, reg) },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+// =========================================================================
+// TAB 3: PARTITIONS (Clean Liquid Glass image inspector & SHA-256 extractor)
+// =========================================================================
+
+@Composable
+fun PartitionsScreen(
+    state: AppUiState,
+    colors: GlassColors,
+    listState: LazyListState,
+    onInspectCurrent: () -> Unit,
+    onSearchChange: (String) -> Unit,
+    onTogglePartition: (String) -> Unit,
+    onSelectRootEssentials: () -> Unit,
+    onExtractSelected: () -> Unit,
+    onCancelExtract: () -> Unit,
+    onVerifyLocalFile: () -> Unit,
+    onCopySha: (String) -> Unit,
+) {
+    val manifest = state.manifest
+    val cardShape = RoundedCornerShape(colors.cardRadiusDp.dp)
+    val sortedParts = remember(manifest, state.partitionSearch) {
+        val q = state.partitionSearch.trim().lowercase()
+        manifest?.partitions.orEmpty()
+            .filter { q.isEmpty() || it.name.lowercase().contains(q) }
+            .sortedWith(compareByDescending<PartitionManifest> { it.isCriticalRootPartition }.thenBy { it.name })
+    }
+
+    LazyColumn(
+        state = listState,
+        modifier = Modifier
+            .fillMaxSize()
+            .rubberBandOverscroll(),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 108.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        item {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .appCardSurface(colors, cardShape)
+                    .padding(16.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("Firmware Images", style = MaterialTheme.typography.titleLarge, color = colors.text)
+                    TextButton(onClick = onVerifyLocalFile) { Text("Verify .img", color = colors.seed) }
+                }
+                if (manifest != null) {
+                    Spacer(Modifier.height(6.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        StatusPill(
+                            text = manifest.otaTypeLabel,
+                            bg = (if (!manifest.isIncremental) colors.pass else colors.warn).copy(alpha = 0.18f),
+                            fg = if (!manifest.isIncremental) colors.pass else colors.warn,
+                        )
+                        StatusPill("${manifest.partitions.size} images", colors.surfaceSoft, colors.text)
+                        StatusPill("Read ${formatBytes(manifest.bytesFetchedForManifest)}", colors.seed2.copy(alpha = 0.18f), colors.seed2)
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = "Archive size: ${formatBytes(manifest.archiveSize)} · Block ${manifest.blockSize} B",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.muted,
+                    )
+                } else {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = state.inspectError ?: "Check an OTA update first to browse & extract individual images like boot, init_boot, vendor_boot, and vbmeta.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (state.inspectError != null) colors.err else colors.muted,
+                    )
+                    if (state.checkinResult?.hasUpdate == true || state.directOtaUrlInput.startsWith("http")) {
+                        Spacer(Modifier.height(10.dp))
+                        Box(
+                            modifier = Modifier
+                                .height(42.dp)
+                                .appAccentSurface(colors, RoundedCornerShape(12.dp))
+                                .clickable { onInspectCurrent() }
+                                .padding(horizontal = 16.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text("Load Image List", color = onAccentColor(colors.seed), fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Extraction progress card
+        if (state.extractProgress.active) {
+            val p = state.extractProgress
+            item {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .appCardSurface(colors, RoundedCornerShape(20.dp), borderTint = colors.seed)
+                        .padding(14.dp),
+                ) {
+                    Text(p.statusText, style = MaterialTheme.typography.labelMedium, color = colors.text)
+                    Spacer(Modifier.height(8.dp))
+                    val frac = if (p.totalBytesEstimate > 0L) (p.bytesDownloaded.toFloat() / p.totalBytesEstimate.toFloat()).coerceIn(0f, 1f) else 0f
+                    LinearProgressIndicator(
+                        progress = { frac },
+                        color = colors.seed,
+                        trackColor = colors.surfaceSoft,
+                        modifier = Modifier.fillMaxWidth().height(7.dp).clip(CircleShape),
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "${p.partitionIndex}/${p.partitionCount} · ${formatBytes(p.bytesDownloaded)} / ${formatBytes(p.totalBytesEstimate)}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.muted,
+                        )
+                        TextButton(onClick = onCancelExtract) { Text("Cancel", color = colors.err) }
+                    }
+                }
+            }
+        }
+
+        // Verified saved images card
+        if (state.extractedResults.isNotEmpty()) {
+            item {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .appCardSurface(colors, RoundedCornerShape(20.dp), borderTint = colors.pass)
+                        .padding(14.dp),
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(AppIcons.CheckCircle, contentDescription = null, tint = colors.pass, modifier = Modifier.size(20.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Verified & Saved (${state.extractedResults.size})", style = MaterialTheme.typography.titleMedium, color = colors.pass)
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    state.extractedResults.forEach { r ->
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 4.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(colors.surfaceSoft)
+                                .clickable { onCopySha(r.sha256) }
+                                .padding(10.dp),
+                        ) {
+                            Text("${r.name}.img (${formatBytes(r.size)})", style = MaterialTheme.typography.labelMedium, color = colors.text)
+                            Text(r.savedLocation, style = MaterialTheme.typography.bodySmall, color = colors.muted)
+                            Text("SHA-256: ${r.sha256.take(24)}… (tap to copy)", style = MaterialTheme.typography.labelSmall, color = colors.pass)
+                        }
+                    }
+                }
+            }
+        }
+
+        if (manifest != null) {
+            item {
+                OutlinedTextField(
+                    value = state.partitionSearch,
+                    onValueChange = onSearchChange,
+                    placeholder = { Text("Filter images…") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                )
+                Spacer(Modifier.height(10.dp))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = onSelectRootEssentials, shape = RoundedCornerShape(12.dp)) {
+                        Text("Boot / Root", color = colors.text)
+                    }
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(42.dp)
+                            .appAccentSurface(colors, RoundedCornerShape(12.dp))
+                            .clickable(enabled = state.selectedPartitions.isNotEmpty() && !state.extractProgress.active) {
+                                onExtractSelected()
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(AppIcons.Download, contentDescription = null, tint = onAccentColor(colors.seed), modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Extract (${state.selectedPartitions.size})", color = onAccentColor(colors.seed), fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+            }
+
+            items(sortedParts, key = { it.name }) { part ->
+                val checked = part.name in state.selectedPartitions
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .appCardSurface(
+                            colors = colors,
+                            shape = RoundedCornerShape(16.dp),
+                            borderTint = when {
+                                checked -> colors.seed
+                                part.isCriticalRootPartition -> colors.seed2.copy(alpha = 0.55f)
+                                else -> null
+                            },
+                        )
+                        .clickable(enabled = part.extractableStandalone) { onTogglePartition(part.name) }
+                        .padding(horizontal = 10.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Checkbox(checked = checked, enabled = part.extractableStandalone, onCheckedChange = { onTogglePartition(part.name) })
+                    Column(modifier = Modifier.weight(1f)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(part.name, style = MaterialTheme.typography.titleMedium, color = colors.text)
+                            if (part.isCriticalRootPartition) {
+                                Spacer(Modifier.width(6.dp))
+                                StatusPill("ROOT", colors.seed2.copy(alpha = 0.18f), colors.seed2)
+                            }
+                            if (!part.extractableStandalone) {
+                                Spacer(Modifier.width(6.dp))
+                                StatusPill("DIFF", colors.warn.copy(alpha = 0.18f), colors.warn)
+                            }
+                        }
+                        Text(
+                            text = formatBytes(part.newSize),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.muted,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+// =========================================================================
+// CLEAN SETTINGS SHEET (replaces cluttered Debug tab!)
+// =========================================================================
+
+@Composable
+fun SettingsSheetContent(
+    state: AppUiState,
+    colors: GlassColors,
+    onSetThemeMode: (String) -> Unit,
+    onSaveCatalogUrl: (String) -> Unit,
+    onReplayIntro: () -> Unit,
+    onCopyAdbCommand: () -> Unit,
+    onPastedLogcatChange: (String) -> Unit,
+    onParseLogcat: () -> Unit,
+    onClose: () -> Unit,
+) {
+    var catInput by remember(state.catalogUrl) { mutableStateOf(state.catalogUrl) }
+    var showAdvanced by remember { mutableStateOf(false) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 20.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        Text("Settings", style = MaterialTheme.typography.headlineSmall, color = colors.text)
+
+        // Theme Mode
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Text("Appearance", style = MaterialTheme.typography.labelMedium, color = colors.muted)
+            Spacer(Modifier.height(8.dp))
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf("system" to "System", "dark" to "Dark", "light" to "Light").forEach { (id, label) ->
+                    GlassChip(
+                        label = label,
+                        selected = state.themeMode == id,
+                        colors = colors,
+                        onClick = { onSetThemeMode(id) },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+        }
+
+        // Optional Archive Catalog URL
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(16.dp))
+                .background(colors.surfaceSoft)
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text("Archive Catalog URL (Optional)", style = MaterialTheme.typography.labelMedium, color = colors.text)
+            OutlinedTextField(
+                value = catInput,
+                onValueChange = { catInput = it },
+                placeholder = { Text("https://raw.githubusercontent.com/.../models.json") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = { onSaveCatalogUrl(catInput) }, shape = RoundedCornerShape(10.dp)) { Text("Save") }
+                TextButton(onClick = onReplayIntro) { Text("Replay Intro", color = colors.seed) }
+            }
+        }
+
+        // Collapsed Advanced (Logcat OTA grabber only when explicitly opened!)
+        TextButton(onClick = { showAdvanced = !showAdvanced }) {
+            Text(if (showAdvanced) "Hide Advanced ▴" else "Advanced (Logcat URL Grabber) ▾", color = colors.muted)
+        }
+        AnimatedVisibility(visible = showAdvanced) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(colors.surfaceSoft)
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedTextField(
+                    value = state.pastedLogcatText,
+                    onValueChange = onPastedLogcatChange,
+                    placeholder = { Text("Paste logcat output line…") },
+                    maxLines = 3,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = onCopyAdbCommand, shape = RoundedCornerShape(10.dp)) { Text("Copy ADB Cmd") }
+                    Button(onClick = onParseLogcat, shape = RoundedCornerShape(10.dp)) { Text("Grab URL") }
+                }
+            }
+        }
+
+        Spacer(Modifier.height(6.dp))
+        OutlinedButton(onClick = onClose, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp)) {
+            Text("Done")
+        }
+        Spacer(Modifier.height(14.dp))
+    }
+}
+
+// =========================================================================
+// DIALOGS
+// =========================================================================
+
 @Composable
 private fun ModelPickerDialog(
     brand: String,
-    models: List<io.github.transsionota.finder.core.TranssionPreset>,
+    models: List<TranssionPreset>,
     selectedId: String?,
-    onSelect: (io.github.transsionota.finder.core.TranssionPreset) -> Unit,
+    colors: GlassColors,
+    onSelect: (TranssionPreset) -> Unit,
     onDismiss: () -> Unit,
 ) {
     var query by remember { mutableStateOf("") }
     val filtered = remember(models, query) {
         val q = query.trim().lowercase()
-        if (q.isEmpty()) models
-        else models.filter {
-            it.marketName.lowercase().contains(q) ||
-                it.code.lowercase().contains(q) ||
-                it.device.lowercase().contains(q)
+        if (q.isEmpty()) models else models.filter {
+            it.marketName.lowercase().contains(q) || it.code.lowercase().contains(q) || it.device.lowercase().contains(q)
         }
     }
-
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Select $brand Model") },
@@ -875,51 +1207,27 @@ private fun ModelPickerDialog(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(12.dp),
                 )
-                Column(
-                    modifier = Modifier
-                        .height(340.dp)
-                        .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
+                Column(modifier = Modifier.height(340.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     filtered.forEach { m ->
                         val isSel = m.id == selectedId
                         Surface(
-                            color = if (isSel) MaterialTheme.colorScheme.primaryContainer
-                            else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                            color = if (isSel) colors.seed.copy(alpha = 0.22f) else colors.surfaceSoft,
                             shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { onSelect(m) },
+                            modifier = Modifier.fillMaxWidth().clickable { onSelect(m) },
                         ) {
                             Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
-                                Text(
-                                    text = m.marketName,
-                                    style = MaterialTheme.typography.titleMedium,
-                                    color = if (isSel) MaterialTheme.colorScheme.onPrimaryContainer
-                                    else MaterialTheme.colorScheme.onSurface,
-                                )
-                                Text(
-                                    text = "${m.code} · Regions: ${m.regions.joinToString(", ") { it.region }}",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
+                                Text(m.marketName, style = MaterialTheme.typography.titleMedium, color = if (isSel) colors.seed else colors.text)
+                                Text("${m.code} · Regions: ${m.regions.joinToString(", ") { it.region }}", style = MaterialTheme.typography.bodySmall, color = colors.muted)
                             }
                         }
                     }
                     if (filtered.isEmpty()) {
-                        Text(
-                            text = "No matching $brand models found.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(8.dp),
-                        )
+                        Text("No matching $brand models found.", style = MaterialTheme.typography.bodySmall, color = colors.muted)
                     }
                 }
             }
         },
-        confirmButton = {
-            TextButton(onClick = onDismiss) { Text("Close") }
-        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Close") } },
     )
 }
 
@@ -937,754 +1245,15 @@ private fun CustomRegionDialog(
         title = { Text("Custom Region Code") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    text = "Enter a region suffix like OP, IN, GL, RU, TR, EU, EEA, or ID.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                OutlinedTextField(
-                    value = suffix,
-                    onValueChange = { suffix = it },
-                    label = { Text("Region suffix") },
-                    placeholder = { Text("e.g. TR") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Text(
-                    text = "Will probe product: $productCode-${clean.ifBlank { "OP" }}",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.primary,
-                )
+                Text("Enter a suffix like OP, IN, GL, RU, TR, EU, EEA, or ID.", style = MaterialTheme.typography.bodySmall)
+                OutlinedTextField(suffix, { suffix = it }, label = { Text("Region suffix") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                Text("Product: $productCode-${clean.ifBlank { "OP" }}", style = MaterialTheme.typography.labelSmall, color = AppColors.Emerald)
             }
         },
-        confirmButton = {
-            Button(
-                onClick = { onApply(clean) },
-                enabled = clean.isNotEmpty(),
-            ) { Text("Apply") }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel") }
-        },
+        confirmButton = { Button(onClick = { onApply(clean) }, enabled = clean.isNotEmpty()) { Text("Apply") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
     )
 }
-
-// =========================================================================
-// TAB 2: DEVICES (Infinix / TECNO / Itel selector + Custom + Direct URL)
-// =========================================================================
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-fun DevicesScreen(
-    state: AppUiState,
-    onBrandFilter: (String) -> Unit,
-    onSearchChange: (String) -> Unit,
-    onSelectPreset: (io.github.transsionota.finder.core.TranssionPreset, io.github.transsionota.finder.core.RegionPreset) -> Unit,
-    onAutoDetect: () -> Unit,
-    onOpenCustomDialog: () -> Unit,
-    onDirectUrlChange: (String) -> Unit,
-    onInspectDirectUrl: (String) -> Unit,
-) {
-    val filtered = remember(state.presets, state.brandFilter, state.deviceSearch) {
-        val q = state.deviceSearch.trim().lowercase()
-        state.presets.filter { p ->
-            val brandOk = state.brandFilter == "All" || p.brand.equals(state.brandFilter, ignoreCase = true)
-            val qOk = q.isEmpty() ||
-                p.marketName.lowercase().contains(q) ||
-                p.code.lowercase().contains(q) ||
-                p.device.lowercase().contains(q) ||
-                p.regions.any { it.product.lowercase().contains(q) }
-            brandOk && qOk
-        }
-    }
-
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        // Direct OTA URL Box
-        item {
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                shape = RoundedCornerShape(16.dp),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Column(modifier = Modifier.padding(14.dp)) {
-                    Text("Direct OTA URL (Paste & Extract)", style = MaterialTheme.typography.titleMedium)
-                    Spacer(Modifier.height(6.dp))
-                    OutlinedTextField(
-                        value = state.directOtaUrlInput,
-                        onValueChange = onDirectUrlChange,
-                        placeholder = { Text("https://android.googleapis.com/packages/ota-api/package/…zip") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp),
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(
-                            onClick = { onInspectDirectUrl(state.directOtaUrlInput) },
-                            enabled = state.directOtaUrlInput.startsWith("http"),
-                            shape = RoundedCornerShape(10.dp),
-                        ) {
-                            Text("Inspect Partitions")
-                        }
-                        OutlinedButton(
-                            onClick = onOpenCustomDialog,
-                            shape = RoundedCornerShape(10.dp),
-                        ) {
-                            Text("Custom Profile")
-                        }
-                    }
-                }
-            }
-        }
-
-        // Auto-Detect Card
-        item {
-            Surface(
-                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
-                shape = RoundedCornerShape(14.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable { onAutoDetect() },
-            ) {
-                Row(
-                    modifier = Modifier.padding(14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = if (state.isHostTranssion) "Auto-Detect This Transsion Phone"
-                            else "Host Phone: ${state.hostDeviceSummary}",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurface,
-                        )
-                        Text(
-                            text = if (state.isHostTranssion) "Tap to read Build.* and check live OTA"
-                            else "Select any preset below (works from any Android brand)",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    if (state.isHostTranssion) {
-                        StatusPill("READ", MaterialTheme.colorScheme.primaryContainer, MaterialTheme.colorScheme.primary)
-                    }
-                }
-            }
-        }
-
-        // Search & Brand Filter Chips
-        item {
-            OutlinedTextField(
-                value = state.deviceSearch,
-                onValueChange = onSearchChange,
-                leadingIcon = { Icon(AppIcons.Search, contentDescription = null, modifier = Modifier.size(20.dp)) },
-                placeholder = { Text("Search GT 20 Pro, X6871, Camon 30, S25…") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(14.dp),
-            )
-            Spacer(Modifier.height(10.dp))
-            Row(
-                modifier = Modifier.horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                listOf("All", "Infinix", "TECNO", "Itel").forEach { brand ->
-                    FilterChip(
-                        selected = state.brandFilter.equals(brand, ignoreCase = true),
-                        onClick = { onBrandFilter(brand) },
-                        label = {
-                            val count = if (brand == "All") state.presets.size
-                            else state.presets.count { it.brand.equals(brand, ignoreCase = true) }
-                            Text("$brand ($count)")
-                        },
-                        colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
-                            selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                        ),
-                    )
-                }
-            }
-        }
-
-        // Device Preset Cards
-        items(filtered, key = { it.id }) { preset ->
-            val isSelectedModel = state.selectedPreset?.id == preset.id
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                border = BorderStroke(
-                    1.dp,
-                    if (isSelectedModel) AppColors.Emerald else MaterialTheme.colorScheme.outline,
-                ),
-                shape = RoundedCornerShape(16.dp),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Column(modifier = Modifier.padding(14.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = preset.marketName,
-                                style = MaterialTheme.typography.titleMedium,
-                                color = MaterialTheme.colorScheme.onSurface,
-                            )
-                            Text(
-                                text = "${preset.device} · SDK ${preset.sdkDefault}",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                        StatusPill(
-                            text = preset.brand,
-                            containerColor = MaterialTheme.colorScheme.surfaceVariant,
-                            contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    Spacer(Modifier.height(10.dp))
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        preset.regions.forEach { reg ->
-                            val isActive = isSelectedModel && state.selectedRegion?.product == reg.product
-                            Surface(
-                                color = if (isActive) MaterialTheme.colorScheme.primary
-                                else MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
-                                contentColor = if (isActive) MaterialTheme.colorScheme.onPrimary
-                                else MaterialTheme.colorScheme.onPrimaryContainer,
-                                shape = RoundedCornerShape(10.dp),
-                                modifier = Modifier.clickable { onSelectPreset(preset, reg) },
-                            ) {
-                                Text(
-                                    text = if (reg.lastKnownSize.isNotBlank()) "${reg.region} · ${reg.lastKnownSize}"
-                                    else reg.region,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        item {
-            Spacer(Modifier.height(12.dp))
-        }
-    }
-}
-
-// =========================================================================
-// TAB 3: PARTITIONS (HTTP Range Manifest Inspector + Verified Extractor)
-// =========================================================================
-
-@Composable
-fun PartitionsScreen(
-    state: AppUiState,
-    onInspectCurrent: () -> Unit,
-    onSearchChange: (String) -> Unit,
-    onTogglePartition: (String) -> Unit,
-    onSelectRootEssentials: () -> Unit,
-    onExtractSelected: () -> Unit,
-    onCancelExtract: () -> Unit,
-    onVerifyLocalFile: () -> Unit,
-    onCopySha: (String) -> Unit,
-) {
-    val manifest = state.manifest
-    val sortedParts = remember(manifest, state.partitionSearch) {
-        val q = state.partitionSearch.trim().lowercase()
-        manifest?.partitions.orEmpty()
-            .filter { q.isEmpty() || it.name.lowercase().contains(q) }
-            .sortedWith(
-                compareByDescending<PartitionManifest> { it.isCriticalRootPartition }
-                    .thenBy { it.name },
-            )
-    }
-
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        // Header / Summary Card
-        item {
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                shape = RoundedCornerShape(18.dp),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Column(modifier = Modifier.padding(16.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text("Payload Inspector", style = MaterialTheme.typography.titleLarge)
-                        TextButton(onClick = onVerifyLocalFile) {
-                            Text("Verify .img")
-                        }
-                    }
-                    if (manifest != null) {
-                        Spacer(Modifier.height(6.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            StatusPill(
-                                text = manifest.otaTypeLabel,
-                                containerColor = if (!manifest.isIncremental) AppColors.EmeraldContainer else AppColors.AmberContainer,
-                                contentColor = if (!manifest.isIncremental) AppColors.Emerald else AppColors.Amber,
-                            )
-                            StatusPill(
-                                text = "${manifest.partitions.size} partitions",
-                                containerColor = MaterialTheme.colorScheme.surfaceVariant,
-                                contentColor = MaterialTheme.colorScheme.onSurface,
-                            )
-                            StatusPill(
-                                text = "Read ${formatBytes(manifest.bytesFetchedForManifest)}",
-                                containerColor = AppColors.SkyContainer,
-                                contentColor = AppColors.Sky,
-                            )
-                        }
-                        Spacer(Modifier.height(6.dp))
-                        Text(
-                            text = "Archive: ${formatBytes(manifest.archiveSize)} · minor_version=${manifest.minorVersion} · block=${manifest.blockSize}",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    } else if (state.isInspecting) {
-                        Spacer(Modifier.height(10.dp))
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-                            Spacer(Modifier.width(10.dp))
-                            Text("Fetching ZIP64 + CrAU v2 manifest via HTTP Range…", style = MaterialTheme.typography.bodySmall)
-                        }
-                    } else {
-                        Spacer(Modifier.height(8.dp))
-                        Text(
-                            text = state.inspectError
-                                ?: "Check an update on the Updates tab (or paste an OTA URL in Devices) to inspect partitions with ~400 KB of traffic.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = if (state.inspectError != null) MaterialTheme.colorScheme.error
-                            else MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        if (state.checkinResult?.hasUpdate == true || state.directOtaUrlInput.startsWith("http")) {
-                            Spacer(Modifier.height(10.dp))
-                            Button(onClick = onInspectCurrent, shape = RoundedCornerShape(10.dp)) {
-                                Text("Inspect Current OTA URL")
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Extraction Progress Card
-        if (state.extractProgress.active) {
-            val p = state.extractProgress
-            item {
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = AppColors.EmeraldContainer.copy(alpha = 0.55f)),
-                    border = BorderStroke(1.dp, AppColors.Emerald.copy(alpha = 0.5f)),
-                    shape = RoundedCornerShape(16.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Column(modifier = Modifier.padding(14.dp)) {
-                        Text(p.statusText, style = MaterialTheme.typography.labelMedium)
-                        Spacer(Modifier.height(8.dp))
-                        val frac = if (p.totalBytesEstimate > 0L) {
-                            (p.bytesDownloaded.toFloat() / p.totalBytesEstimate.toFloat()).coerceIn(0f, 1f)
-                        } else 0f
-                        LinearProgressIndicator(
-                            progress = { frac },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(6.dp)
-                                .clip(RoundedCornerShape(99.dp)),
-                        )
-                        Spacer(Modifier.height(6.dp))
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                text = "Image ${p.partitionIndex}/${p.partitionCount} · ${formatBytes(p.bytesDownloaded)} / ${formatBytes(p.totalBytesEstimate)}",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            TextButton(onClick = onCancelExtract) {
-                                Text("Cancel", color = MaterialTheme.colorScheme.error)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Verified Saved Results Card
-        if (state.extractedResults.isNotEmpty()) {
-            item {
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                    border = BorderStroke(1.dp, AppColors.Emerald),
-                    shape = RoundedCornerShape(16.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Column(modifier = Modifier.padding(14.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(AppIcons.CheckCircle, contentDescription = null, tint = AppColors.Emerald, modifier = Modifier.size(20.dp))
-                            Spacer(Modifier.width(8.dp))
-                            Text(
-                                text = "SHA-256 Verified & Saved (${state.extractedResults.size})",
-                                style = MaterialTheme.typography.titleMedium,
-                                color = AppColors.Emerald,
-                            )
-                        }
-                        Spacer(Modifier.height(8.dp))
-                        state.extractedResults.forEach { r ->
-                            Surface(
-                                color = MaterialTheme.colorScheme.background,
-                                shape = RoundedCornerShape(10.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(vertical = 4.dp)
-                                    .clickable { onCopySha(r.sha256) },
-                            ) {
-                                Column(modifier = Modifier.padding(10.dp)) {
-                                    Text(
-                                        text = "${r.name}.img (${formatBytes(r.size)})",
-                                        style = MaterialTheme.typography.labelMedium,
-                                    )
-                                    Text(
-                                        text = r.savedLocation,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                    Text(
-                                        text = "SHA-256: ${r.sha256}",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = AppColors.Emerald,
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        if (manifest != null) {
-            item {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    OutlinedTextField(
-                        value = state.partitionSearch,
-                        onValueChange = onSearchChange,
-                        placeholder = { Text("Filter partitions…") },
-                        singleLine = true,
-                        modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(12.dp),
-                    )
-                }
-                Spacer(Modifier.height(8.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    OutlinedButton(
-                        onClick = onSelectRootEssentials,
-                        shape = RoundedCornerShape(10.dp),
-                    ) {
-                        Text("Root Essentials")
-                    }
-                    Button(
-                        onClick = onExtractSelected,
-                        enabled = state.selectedPartitions.isNotEmpty() && !state.extractProgress.active,
-                        modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(10.dp),
-                    ) {
-                        Icon(AppIcons.Download, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Extract (${state.selectedPartitions.size})")
-                    }
-                }
-            }
-
-            items(sortedParts, key = { it.name }) { part ->
-                val checked = part.name in state.selectedPartitions
-                Surface(
-                    color = MaterialTheme.colorScheme.surface,
-                    border = BorderStroke(
-                        1.dp,
-                        when {
-                            checked -> AppColors.Emerald
-                            part.isCriticalRootPartition -> AppColors.Sky.copy(alpha = 0.45f)
-                            else -> MaterialTheme.colorScheme.outline
-                        },
-                    ),
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable(enabled = part.extractableStandalone) { onTogglePartition(part.name) },
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Checkbox(
-                            checked = checked,
-                            enabled = part.extractableStandalone,
-                            onCheckedChange = { onTogglePartition(part.name) },
-                        )
-                        Column(modifier = Modifier.weight(1f)) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text(
-                                    text = part.name,
-                                    style = MaterialTheme.typography.titleMedium,
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                )
-                                if (part.isCriticalRootPartition) {
-                                    Spacer(Modifier.width(6.dp))
-                                    StatusPill("BOOT/ROOT", AppColors.SkyContainer, AppColors.Sky)
-                                }
-                                if (!part.extractableStandalone) {
-                                    Spacer(Modifier.width(6.dp))
-                                    StatusPill("DIFF", AppColors.AmberContainer, AppColors.Amber)
-                                }
-                            }
-                            Text(
-                                text = "${formatBytes(part.newSize)} · ${part.opCounts.entries.joinToString(", ") { "${it.key}×${it.value}" }}",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            if (part.newSha256.isNotBlank()) {
-                                Text(
-                                    text = "sha256: ${part.newSha256.take(24)}…",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-// =========================================================================
-// TAB 4: DEBUG & SETTINGS (Transparent log console + GitHub Catalog + Shizuku)
-// =========================================================================
-
-@Composable
-fun DebugSettingsScreen(
-    state: AppUiState,
-    onToggleDebugPanel: (Boolean) -> Unit,
-    onSaveCatalogUrl: (String) -> Unit,
-    onCopyLogs: () -> Unit,
-    onClearLogs: () -> Unit,
-    onCopyAdbCommand: () -> Unit,
-    onPastedLogcatChange: (String) -> Unit,
-    onParseLogcat: () -> Unit,
-) {
-    var catInput by remember(state.catalogUrl) { mutableStateOf(state.catalogUrl) }
-    val adbCmd = "adb logcat -d | grep -iE 'ota-api/package|googleapis.com/packages'"
-
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
-    ) {
-        // GitHub Catalog Cache Setting
-        item {
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                shape = RoundedCornerShape(16.dp),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Column(modifier = Modifier.padding(16.dp)) {
-                    Text("GitHub Catalog Cache (Optional)", style = MaterialTheme.typography.titleMedium)
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        text = "Checked BEFORE querying Google so verified boot images download directly without re-extracting.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    OutlinedTextField(
-                        value = catInput,
-                        onValueChange = { catInput = it },
-                        placeholder = { Text("https://raw.githubusercontent.com/<user>/<repo>/main/catalog/models.json") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp),
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    Button(
-                        onClick = { onSaveCatalogUrl(catInput) },
-                        shape = RoundedCornerShape(10.dp),
-                    ) {
-                        Text("Save Catalog URL")
-                    }
-                }
-            }
-        }
-
-        // Optional Shizuku / ADB Logcat URL Fallback
-        item {
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                shape = RoundedCornerShape(16.dp),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Column(modifier = Modifier.padding(16.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text("Logcat OTA Grabber (Fallback)", style = MaterialTheme.typography.titleMedium)
-                        StatusPill(
-                            text = if (state.shizukuInstalled) "Shizuku Found" else "ADB Ready",
-                            containerColor = if (state.shizukuInstalled) AppColors.EmeraldContainer else MaterialTheme.colorScheme.surfaceVariant,
-                            contentColor = if (state.shizukuInstalled) AppColors.Emerald else MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    Spacer(Modifier.height(6.dp))
-                    Text(
-                        text = "If a real Transsion phone gets a newer incremental update not returned to synthetic profiles, run this command and paste the output below:",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    Surface(
-                        color = MaterialTheme.colorScheme.background,
-                        shape = RoundedCornerShape(10.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { onCopyAdbCommand() },
-                    ) {
-                        Text(
-                            text = adbCmd,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.padding(10.dp),
-                        )
-                    }
-                    Spacer(Modifier.height(8.dp))
-                    OutlinedTextField(
-                        value = state.pastedLogcatText,
-                        onValueChange = onPastedLogcatChange,
-                        placeholder = { Text("Paste logcat output line here…") },
-                        maxLines = 4,
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp),
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedButton(onClick = onCopyAdbCommand, shape = RoundedCornerShape(10.dp)) {
-                            Text("Copy ADB Cmd")
-                        }
-                        Button(onClick = onParseLogcat, shape = RoundedCornerShape(10.dp)) {
-                            Text("Extract & Copy URL")
-                        }
-                    }
-                }
-            }
-        }
-
-        // Transparent Debug Console Toggle + Logs
-        item {
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                shape = RoundedCornerShape(16.dp),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Column(modifier = Modifier.padding(16.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("Show Live Debug Panel", style = MaterialTheme.typography.titleMedium)
-                            Text(
-                                text = "Toggle visibility of request/response & SHA-256 logs",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                        Switch(checked = state.showDebugPanel, onCheckedChange = onToggleDebugPanel)
-                    }
-
-                    AnimatedVisibility(visible = state.showDebugPanel) {
-                        Column {
-                            Spacer(Modifier.height(10.dp))
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                OutlinedButton(onClick = onCopyLogs, shape = RoundedCornerShape(10.dp)) {
-                                    Text("Copy Log")
-                                }
-                                TextButton(onClick = onClearLogs) {
-                                    Text("Clear")
-                                }
-                            }
-                            Spacer(Modifier.height(8.dp))
-                            Surface(
-                                color = MaterialTheme.colorScheme.background,
-                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                                shape = RoundedCornerShape(12.dp),
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                Column(modifier = Modifier.padding(10.dp)) {
-                                    if (state.debugLogs.isEmpty()) {
-                                        Text(
-                                            text = "No logs yet.",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
-                                    } else {
-                                        state.debugLogs.asReversed().take(80).forEach { e ->
-                                            Text(
-                                                text = "${e.timestamp} [${e.tag}] ${e.message}",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = if (e.isError) MaterialTheme.colorScheme.error
-                                                else MaterialTheme.colorScheme.onSurface,
-                                                fontFamily = FontFamily.Monospace,
-                                                fontSize = 11.sp,
-                                            )
-                                            HorizontalDivider(
-                                                modifier = Modifier.padding(vertical = 4.dp),
-                                                color = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f),
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-// =========================================================================
-// DIALOGS
-// =========================================================================
 
 @Composable
 fun CustomProfileDialog(
@@ -1703,20 +1272,12 @@ fun CustomProfileDialog(
         onDismissRequest = onDismiss,
         title = { Text("Custom Transsion Profile") },
         text = {
-            Column(
-                modifier = Modifier.verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Text(
-                    text = "Only brand + model + device + product region suffix are required (leave fingerprint empty to synthesize automatically).",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+            Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(brand, { brand = it }, label = { Text("Brand (Infinix / TECNO / Itel)") }, singleLine = true)
-                OutlinedTextField(model, { model = it }, label = { Text("Model (e.g. Infinix X6871)") }, singleLine = true)
-                OutlinedTextField(device, { device = it }, label = { Text("Device (e.g. Infinix-X6871)") }, singleLine = true)
-                OutlinedTextField(product, { product = it }, label = { Text("Product+Region (e.g. X6871-OP)") }, singleLine = true)
-                OutlinedTextField(sdkText, { sdkText = it.filter(Char::isDigit) }, label = { Text("SDK Version (e.g. 34)") }, singleLine = true)
+                OutlinedTextField(model, { model = it }, label = { Text("Model") }, singleLine = true)
+                OutlinedTextField(device, { device = it }, label = { Text("Device") }, singleLine = true)
+                OutlinedTextField(product, { product = it }, label = { Text("Product+Region") }, singleLine = true)
+                OutlinedTextField(sdkText, { sdkText = it.filter(Char::isDigit) }, label = { Text("SDK Version") }, singleLine = true)
                 OutlinedTextField(fingerprint, { fingerprint = it }, label = { Text("Fingerprint (optional)") }, maxLines = 2)
             }
         },
@@ -1739,19 +1300,15 @@ fun CustomProfileDialog(
                     )
                 },
                 enabled = brand.isNotBlank() && product.isNotBlank() && device.isNotBlank(),
-            ) {
-                Text("Apply & Check")
-            }
+            ) { Text("Apply & Check") }
         },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel") }
-        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
     )
 }
 
 @Composable
 fun VerifyResultDialog(
-    result: io.github.transsionota.finder.core.VerifyFileResult,
+    result: VerifyFileResult,
     onCopySha: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -1769,69 +1326,18 @@ fun VerifyResultDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("File: ${result.fileName}", style = MaterialTheme.typography.bodyMedium)
-                Text("Size: ${formatBytes(result.size)} (${result.size} bytes)", style = MaterialTheme.typography.bodySmall)
+                Text("Size: ${formatBytes(result.size)}", style = MaterialTheme.typography.bodySmall)
                 if (result.matchedPartition != null) {
                     Text(
-                        text = if (result.matchesExpected == true) {
-                            "Matches manifest partition '${result.matchedPartition}'"
-                        } else {
-                            "Does NOT match manifest partition '${result.matchedPartition}'!"
-                        },
+                        text = if (result.matchesExpected == true) "Matches '${result.matchedPartition}'" else "Does NOT match '${result.matchedPartition}'!",
                         style = MaterialTheme.typography.labelMedium,
-                        color = if (result.matchesExpected == true) AppColors.Emerald else MaterialTheme.colorScheme.error,
+                        color = if (result.matchesExpected == true) AppColors.Emerald else AppColors.Danger,
                     )
                 }
-                Text(
-                    text = result.sha256,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.primary,
-                )
+                Text(result.sha256, style = MaterialTheme.typography.labelSmall, color = AppColors.Emerald)
             }
         },
-        confirmButton = {
-            Button(onClick = { onCopySha(result.sha256) }) { Text("Copy SHA-256") }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Close") }
-        },
-    )
-}
-
-@Composable
-fun SubmissionJsonDialog(
-    json: String,
-    onCopy: () -> Unit,
-    onDismiss: () -> Unit,
-) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("GitHub Catalog Entry JSON") },
-        text = {
-            Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
-                Text(
-                    text = "Check models.json for duplicates before submitting. No secret tokens are stored in this app.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Spacer(Modifier.height(8.dp))
-                Surface(
-                    color = MaterialTheme.colorScheme.background,
-                    shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text(
-                        text = json,
-                        style = MaterialTheme.typography.labelSmall,
-                        modifier = Modifier.padding(10.dp),
-                    )
-                }
-            }
-        },
-        confirmButton = {
-            Button(onClick = onCopy) { Text("Copy JSON") }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Close") }
-        },
+        confirmButton = { Button(onClick = { onCopySha(result.sha256) }) { Text("Copy SHA-256") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Close") } },
     )
 }

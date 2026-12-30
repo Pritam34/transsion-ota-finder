@@ -1,9 +1,11 @@
 package io.github.transsionota.finder.ui
 
 import android.app.Application
+import android.app.DownloadManager
 import android.content.Context
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Environment
 import io.github.transsionota.finder.core.CatalogClient
 import io.github.transsionota.finder.core.CatalogMatch
 import io.github.transsionota.finder.core.CheckinClient
@@ -40,7 +42,6 @@ enum class AppTab(val label: String) {
     UPDATES("Updates"),
     DEVICES("Devices"),
     PARTITIONS("Partitions"),
-    DEBUG("Debug"),
 }
 
 enum class VersionMode(val label: String) {
@@ -74,7 +75,10 @@ data class AppUiState(
     val partitionSearch: String = "",
     val directOtaUrlInput: String = "",
     val catalogUrl: String = "",
-    val showDebugPanel: Boolean = true,
+    val themeMode: String = "system",
+    val loadingStageIndex: Int = 0,
+    val loadingSubtitle: String = "Connecting to Google Check-in…",
+    val loadingProgressFraction: Float? = null,
     val isChecking: Boolean = false,
     val checkinError: String? = null,
     val checkinResult: CheckinResult? = null,
@@ -92,7 +96,19 @@ data class AppUiState(
     val debugLogs: List<DebugLogEntry> = emptyList(),
     val submissionJson: String? = null,
     val pastedLogcatText: String = "",
-)
+) {
+    val bearMood: BearMood
+        get() = when {
+            isChecking || isInspecting || extractProgress.active -> BearMood.SCAN
+            checkinError != null || inspectError != null -> BearMood.ERR
+            extractedResults.isNotEmpty() -> BearMood.OK
+            checkinResult?.hasUpdate == true && manifest?.isIncremental != true -> BearMood.OK
+            checkinResult != null && !checkinResult.hasUpdate -> BearMood.WARN
+            manifest?.isIncremental == true -> BearMood.WARN
+            olderSearchNote != null && olderCandidates.size <= 1 -> BearMood.WARN
+            else -> BearMood.IDLE
+        }
+}
 
 class MainController(private val app: Application) {
 
@@ -119,24 +135,44 @@ class MainController(private val app: Application) {
         val presets = runCatching { PresetRepository.loadPresets(app) }.getOrElse { emptyList() }
         val savedProduct = prefs.getString("selected_product", "X6871-OP").orEmpty()
         val savedCatalogUrl = prefs.getString("catalog_url", "").orEmpty()
-        val savedShowDebug = prefs.getBoolean("show_debug_panel", true)
+        val savedThemeMode = prefs.getString("theme_mode", "dark").orEmpty().ifBlank { "dark" }
 
-        var chosenPreset = presets.firstOrNull { p -> p.regions.any { it.product == savedProduct } }
-            ?: presets.firstOrNull { it.code == "X6871" }
-            ?: presets.firstOrNull()
-        var chosenRegion = chosenPreset?.regions?.firstOrNull { it.product == savedProduct }
-            ?: chosenPreset?.regions?.firstOrNull()
+        val isTranssion = PresetRepository.isCurrentDeviceTranssion()
+        val hostSummary = PresetRepository.readCurrentDeviceSummary()
 
-        val initialProfile = if (chosenPreset != null && chosenRegion != null) {
-            PresetRepository.toProfile(chosenPreset, chosenRegion)
+        var chosenPreset: TranssionPreset?
+        var chosenRegion: RegionPreset?
+        val initialProfile: DeviceProfile
+
+        if (isTranssion) {
+            val hostProfile = PresetRepository.readCurrentDeviceProfile()
+            val matchedByProduct = presets.firstOrNull { p ->
+                p.regions.any { it.product.equals(hostProfile.product, ignoreCase = true) }
+            } ?: presets.firstOrNull { p ->
+                p.device.equals(hostProfile.device, ignoreCase = true)
+            }
+            chosenPreset = matchedByProduct
+            chosenRegion = matchedByProduct?.regions?.firstOrNull {
+                it.product.equals(hostProfile.product, ignoreCase = true)
+            } ?: matchedByProduct?.regions?.firstOrNull()
+            initialProfile = hostProfile
         } else {
-            DeviceProfile(
-                brand = "Infinix",
-                model = "Infinix X6871",
-                device = "Infinix-X6871",
-                product = "X6871-OP",
-                sdkVersion = 34,
-            )
+            chosenPreset = presets.firstOrNull { p -> p.regions.any { it.product == savedProduct } }
+                ?: presets.firstOrNull { it.code == "X6871" }
+                ?: presets.firstOrNull()
+            chosenRegion = chosenPreset?.regions?.firstOrNull { it.product == savedProduct }
+                ?: chosenPreset?.regions?.firstOrNull()
+            initialProfile = if (chosenPreset != null && chosenRegion != null) {
+                PresetRepository.toProfile(chosenPreset, chosenRegion)
+            } else {
+                DeviceProfile(
+                    brand = "Infinix",
+                    model = "Infinix X6871",
+                    device = "Infinix-X6871",
+                    product = "X6871-OP",
+                    sdkVersion = 34,
+                )
+            }
         }
 
         val shizukuInstalled = runCatching {
@@ -144,12 +180,9 @@ class MainController(private val app: Application) {
             true
         }.getOrDefault(false)
 
-        val isTranssion = PresetRepository.isCurrentDeviceTranssion()
-        val hostSummary = PresetRepository.readCurrentDeviceSummary()
-
         _state.value = AppUiState(
             presets = presets,
-            selectedBrand = chosenPreset?.brand ?: "Infinix",
+            selectedBrand = chosenPreset?.brand ?: initialProfile.brand.ifBlank { "Infinix" },
             selectedPreset = chosenPreset,
             selectedRegion = chosenRegion,
             activeProfile = initialProfile,
@@ -157,7 +190,7 @@ class MainController(private val app: Application) {
             hostDeviceSummary = hostSummary,
             shizukuInstalled = shizukuInstalled,
             catalogUrl = savedCatalogUrl,
-            showDebugPanel = savedShowDebug,
+            themeMode = savedThemeMode,
         )
 
         addLog(
@@ -213,9 +246,41 @@ class MainController(private val app: Application) {
         _state.update { it.copy(pastedLogcatText = text) }
     }
 
-    fun setShowDebugPanel(show: Boolean) {
-        prefs.edit().putBoolean("show_debug_panel", show).apply()
-        _state.update { it.copy(showDebugPanel = show) }
+    fun setThemeMode(mode: String) {
+        prefs.edit().putString("theme_mode", mode).apply()
+        _state.update { it.copy(themeMode = mode) }
+    }
+
+    fun downloadFullOta(url: String, titleHint: String = "") {
+        val cleanUrl = url.trim()
+        if (!cleanUrl.startsWith("http://") && !cleanUrl.startsWith("https://")) {
+            _toast.tryEmit("No valid Full OTA URL to download")
+            return
+        }
+        runCatching {
+            val safeName = StorageHelper.sanitizeFolderName(
+                titleHint.ifBlank { cleanUrl.substringAfterLast('/').substringBefore('?').removeSuffix(".zip") },
+            ) + ".zip"
+            val req = DownloadManager.Request(Uri.parse(cleanUrl)).apply {
+                setTitle(titleHint.ifBlank { "Transsion Full OTA" })
+                setDescription("Downloading Full OTA package via DownloadManager")
+                setMimeType("application/zip")
+                setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                setAllowedOverMetered(true)
+                setAllowedOverRoaming(false)
+                setDestinationInExternalPublicDir(
+                    Environment.DIRECTORY_DOWNLOADS,
+                    "TranssionOTAFinder/$safeName",
+                )
+            }
+            val dm = app.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+            val id = dm.enqueue(req)
+            addLog("DOWNLOAD", "Enqueued full OTA #$id → Downloads/TranssionOTAFinder/$safeName")
+            _toast.tryEmit("Downloading full OTA ($safeName) — check notifications")
+        }.onFailure { err ->
+            addLog("DOWNLOAD", "Failed to start DownloadManager: ${err.message}", isError = true)
+            _toast.tryEmit("Download failed: ${err.message}")
+        }
     }
 
     fun setCatalogUrl(url: String) {
@@ -422,6 +487,9 @@ class MainController(private val app: Application) {
         _state.update {
             it.copy(
                 isChecking = true,
+                loadingStageIndex = 0,
+                loadingSubtitle = "Sending Protobuf request for ${profile.product}…",
+                loadingProgressFraction = null,
                 checkinError = null,
                 catalogMatch = null,
                 olderCandidates = emptyList(),
@@ -434,6 +502,7 @@ class MainController(private val app: Application) {
                 val catUrl = _state.value.catalogUrl
                 // 1) Check GitHub catalog cache first if configured
                 if (catUrl.isNotBlank()) {
+                    _state.update { it.copy(loadingStageIndex = 1, loadingSubtitle = "Checking GitHub Catalog cache…") }
                     val hintBuild = _state.value.selectedRegion?.lastKnownTitle.orEmpty()
                         .ifBlank { profile.product }
                     runCatching {
@@ -454,9 +523,11 @@ class MainController(private val app: Application) {
 
                 if (mode == VersionMode.LATEST) {
                     // 2) Live Google Check-in Protobuf query (latest Full T-Card OTA)
+                    _state.update { it.copy(loadingStageIndex = 2, loadingSubtitle = "Querying Google Check-in (${profile.product})…") }
                     val res = CheckinClient.sendCheckin(profile, onLog = ::addLog)
                     _state.update {
                         it.copy(
+                            loadingStageIndex = 3,
                             isChecking = false,
                             checkinResult = res,
                             directOtaUrlInput = res.primaryUrl.ifBlank { it.directOtaUrlInput },
@@ -587,6 +658,9 @@ class MainController(private val app: Application) {
         _state.update {
             it.copy(
                 isInspecting = true,
+                loadingStageIndex = 0,
+                loadingSubtitle = "Opening HTTP Range connection…",
+                loadingProgressFraction = null,
                 inspectError = null,
                 manifestSourceUrl = url,
                 activeTab = if (openPartitionsTab) AppTab.PARTITIONS else it.activeTab,
@@ -595,7 +669,19 @@ class MainController(private val app: Application) {
 
         scope.launch {
             try {
-                val opened = PayloadExtractor.inspectRemote(url, onLog = ::addLog)
+                val opened = PayloadExtractor.inspectRemote(
+                    url = url,
+                    onLog = ::addLog,
+                    onLiveStatus = { stage, subtitle, realFrac ->
+                        _state.update {
+                            it.copy(
+                                loadingStageIndex = stage,
+                                loadingSubtitle = subtitle,
+                                loadingProgressFraction = realFrac,
+                            )
+                        }
+                    },
+                )
                 lastOpenedPayload = opened
                 lastOpenedUrl = url
 

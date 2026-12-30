@@ -97,7 +97,11 @@ object PayloadExtractor {
             }
         }
 
-        fun readAt(offset: Long, length: Int): ByteArray {
+        fun readAt(
+            offset: Long,
+            length: Int,
+            onChunk: (bytesSoFar: Long, totalBytes: Long) -> Unit = { _, _ -> },
+        ): ByteArray {
             if (length == 0) return ByteArray(0)
             require(offset >= 0L && offset + length.toLong() <= totalSize) {
                 "HTTP Range out of bounds: offset=$offset len=$length size=$totalSize"
@@ -121,9 +125,11 @@ object PayloadExtractor {
                     var pos = 0
                     conn.inputStream.use { inp ->
                         while (pos < length) {
-                            val n = inp.read(buf, pos, length - pos)
+                            val chunkLen = minOf(16384, length - pos)
+                            val n = inp.read(buf, pos, chunkLen)
                             if (n <= 0) break
                             pos += n
+                            onChunk(pos.toLong(), length.toLong())
                         }
                     }
                     if (pos != length) {
@@ -289,17 +295,23 @@ object PayloadExtractor {
     fun inspectRemote(
         url: String,
         onLog: (String, String, Boolean) -> Unit = { _, _, _ -> },
+        onLiveStatus: (stageIndex: Int, subtitle: String, realFraction: Float?) -> Unit = { _, _, _ -> },
     ): OpenedPayload {
+        onLiveStatus(0, "Connecting to remote OTA server…", null)
         onLog("PAYLOAD", "Opening HTTP Range reader for $url", false)
         val reader = HttpRangeReader(url)
+        onLiveStatus(1, "Archive size: ${formatBytes(reader.totalSize)} · locating payload.bin…", null)
         val isBin = url.substringBefore('?').lowercase().endsWith(".bin")
         val (baseOffset, payloadSize, srcKind) = if (isBin) {
             Triple(0L, reader.totalSize, "remote-bin")
         } else {
+            onLog("PAYLOAD", "Reading ZIP64 EOCD & Central Directory…", false)
             val (off, sz) = findPayloadEntry(reader, "payload.bin")
+            onLog("PAYLOAD", "Found payload.bin (${formatBytes(sz)}) at byte $off", false)
             Triple(off, sz, "remote-zip")
         }
 
+        onLiveStatus(2, "Reading CrAU v2 header…", 0f)
         val hdr = reader.readAt(baseOffset, 24)
         require(
             hdr[0] == 'C'.code.toByte() && hdr[1] == 'r'.code.toByte() &&
@@ -311,7 +323,12 @@ object PayloadExtractor {
         val sigLen = u32be(hdr, 20)
         require(version == 2L) { "Unsupported payload version $version (expected 2)" }
 
-        val manifestBytes = reader.readAt(baseOffset + 24L, manifestLen.toInt())
+        onLog("PAYLOAD", "Downloading manifest (${formatBytes(manifestLen)})…", false)
+        val manifestBytes = reader.readAt(baseOffset + 24L, manifestLen.toInt()) { done, total ->
+            val frac = if (total > 0L) (done.toFloat() / total.toFloat()).coerceIn(0f, 1f) else null
+            onLiveStatus(2, "Downloading manifest: ${formatBytes(done)} / ${formatBytes(total)}", frac)
+        }
+        onLiveStatus(3, "Parsing DeltaArchiveManifest…", 1f)
         val dataOffset = 24L + manifestLen + sigLen
 
         val mf = ProtoWire.decodeMessage(manifestBytes)
