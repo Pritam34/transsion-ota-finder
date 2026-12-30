@@ -1,0 +1,167 @@
+name: Extract & Publish Verified Boot Images
+
+on:
+  workflow_dispatch:
+    inputs:
+      ota_url:
+        description: "Direct Full or Incremental OTA .zip URL"
+        required: true
+        type: string
+      brand:
+        description: "Brand (e.g. Infinix, TECNO, itel)"
+        required: true
+        type: string
+      model:
+        description: "Model (e.g. X6871)"
+        required: true
+        type: string
+      device:
+        description: "Device codename (e.g. Infinix-X6871)"
+        required: true
+        type: string
+      build_id:
+        description: "Exact target build ID"
+        required: true
+        type: string
+      fingerprint:
+        description: "Exact target ro.build.fingerprint"
+        required: false
+        default: ""
+        type: string
+      partitions:
+        description: "Comma-separated partitions"
+        required: false
+        default: "boot,init_boot,vendor_boot,vbmeta"
+        type: string
+      base_release_tag:
+        description: "Existing release tag with base .img files (only for Incremental OTAs)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.14
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      - name: Check catalog for duplicate build
+        id: check
+        shell: bash
+        run: |
+          if python3 -m ota_finder.cli catalog-check \
+            --catalog catalog/models.json \
+            --brand "${{ inputs.brand }}" \
+            --model "${{ inputs.model }}" \
+            --device "${{ inputs.device }}" \
+            --build-id "${{ inputs.build_id }}"; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install payload-dumper-go (for delta/diff support)
+        if: steps.check.outputs.exists == 'false'
+        shell: bash
+        run: |
+          PDG_VER="1.3.0"
+          curl -sSL "https://github.com/ssut/payload-dumper-go/releases/download/${PDG_VER}/payload-dumper-go_${PDG_VER}_linux_amd64.tar.gz" \
+            | tar -xz -C /usr/local/bin payload-dumper-go
+          chmod +x /usr/local/bin/payload-dumper-go
+
+      - name: Inspect remote OTA manifest
+        if: steps.check.outputs.exists == 'false'
+        shell: bash
+        run: |
+          python3 -m pip install --quiet requests
+          python3 -m ota_finder.cli inspect "${{ inputs.ota_url }}" --json | tee manifest.json
+
+      - name: Download base images (if Incremental)
+        if: steps.check.outputs.exists == 'false' && inputs.base_release_tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          mkdir -p base_images
+          gh release download "${{ inputs.base_release_tag }}" --dir base_images --pattern "*.img"
+
+      - name: Extract and verify partitions
+        if: steps.check.outputs.exists == 'false'
+        shell: bash
+        run: |
+          mkdir -p out
+          OTA_TYPE="$(python3 -c 'import json; print(json.load(open("manifest.json"))["ota_type"])')"
+          if [ "$OTA_TYPE" = "FULL" ]; then
+            python3 -m ota_finder.cli extract "${{ inputs.ota_url }}" \
+              -p "${{ inputs.partitions }}" -o out
+          else
+            if [ -z "${{ inputs.base_release_tag }}" ]; then
+              echo "::error::Incremental OTA requires base_release_tag with matching base .img files."
+              exit 1
+            fi
+            curl -sSL -o ota.zip "${{ inputs.ota_url }}"
+            payload-dumper-go -old base_images -p "${{ inputs.partitions }}" -o out ota.zip
+            python3 - <<'PY'
+          import hashlib, json, os
+          manifest = json.load(open("manifest.json"))
+          by_name = {p["name"]: p for p in manifest["partitions"]}
+          parts = {}
+          for fn in sorted(os.listdir("out")):
+              if not fn.endswith(".img"):
+                  continue
+              name = fn[:-4]
+              path = os.path.join("out", fn)
+              h = hashlib.sha256()
+              with open(path, "rb") as f:
+                  for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                      h.update(chunk)
+              digest = h.hexdigest()
+              exp = by_name.get(name, {}).get("new_sha256", "")
+              if exp and digest != exp:
+                  raise SystemExit(f"SHA-256 mismatch for {fn}: expected {exp}, got {digest}")
+              with open(path + ".sha256", "w") as sf:
+                  sf.write(f"{digest}  {fn}\n")
+              parts[name] = {"path": path, "size": os.path.getsize(path), "sha256": digest, "verified_against_manifest": bool(exp)}
+          json.dump({"ota_type": manifest["ota_type"], "minor_version": manifest["minor_version"], "partitions": parts}, open("out/metadata.json", "w"), indent=2)
+          PY
+          fi
+
+      - name: Publish GitHub Release & update catalog/models.json
+        if: steps.check.outputs.exists == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          SAFE_BRAND="$(echo '${{ inputs.brand }}' | tr '[:upper:] ' '[:lower:]-')"
+          SAFE_MODEL="$(echo '${{ inputs.model }}' | tr '[:upper:] ' '[:lower:]-')"
+          SAFE_BUILD="$(echo '${{ inputs.build_id }}' | tr ' /:' '---')"
+          TAG="${SAFE_BRAND}-${SAFE_MODEL}-${SAFE_BUILD}"
+          RELEASE_BASE="https://github.com/${{ github.repository }}/releases/download/${TAG}"
+          gh release create "$TAG" out/*.img out/*.sha256 out/metadata.json \
+            --title "${{ inputs.brand }} ${{ inputs.model }} (${{ inputs.build_id }})" \
+            --notes "Verified extracted images for ${{ inputs.build_id }}."
+          python3 -m ota_finder.cli catalog-add \
+            --catalog catalog/models.json \
+            --metadata out/metadata.json \
+            --brand "${{ inputs.brand }}" \
+            --model "${{ inputs.model }}" \
+            --device "${{ inputs.device }}" \
+            --build-id "${{ inputs.build_id }}" \
+            --fingerprint "${{ inputs.fingerprint }}" \
+            --ota-url "${{ inputs.ota_url }}" \
+            --base-build "${{ inputs.base_release_tag }}" \
+            --release-base-url "$RELEASE_BASE"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add catalog/models.json
+          git commit -m "catalog: add verified ${TAG}"
+          git push
